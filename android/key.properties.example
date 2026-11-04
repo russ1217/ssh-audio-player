@@ -1,0 +1,9 @@
+# 复制本文件为 android/key.properties 后填入真实值
+# 注意：key.properties 已被 .gitignore 忽略，禁止提交到仓库
+#
+# 推荐用 scripts/setup_signing.sh 自动生成 keystore 并写入本文件
+
+storePassword=你的keystore密码
+keyPassword=你的密钥密码（PKCS12 格式下与 storePassword 相同）
+keyAlias=upload
+storeFile=upload-keystore.jks

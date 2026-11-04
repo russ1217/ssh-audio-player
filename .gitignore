@@ -43,3 +43,9 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# 签名材料：keystore 与密码禁止提交
+/android/key.properties
+*.jks
+*.keystore
+*.p12
