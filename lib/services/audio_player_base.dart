@@ -15,8 +15,21 @@ abstract class AudioPlayerServiceBase {
   Duration get duration;
   int get currentIndex;
 
+  /// 最近一次广播的播放器状态
+  /// 用于恢复播放前判断播放器/数据源是否仍然可用
+  PlayerState get state;
+
   /// 确保播放器已初始化（解决异步初始化竞态条件）
   Future<void> ensureInitialized();
+
+  /// 恢复播放并校验是否真正开始播放
+  ///
+  /// 来电、音频焦点丢失等打断后，音频会话可能已经失效；
+  /// 流式播放的数据源也可能已经断开。调用方需要知道恢复是否真的成功，
+  /// 失败时应重建音频流，而不是停留在"按了播放键没反应"的状态。
+  Future<bool> resumeAndVerify({
+    Duration timeout = const Duration(seconds: 6),
+  });
 
   Future<void> playFile(String filePath, {bool isVideo = false});
   Future<void> playUrl(String url, {bool isVideo = false});

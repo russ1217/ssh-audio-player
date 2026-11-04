@@ -33,6 +33,32 @@ class AudioPlayerService extends AudioPlayerServiceBase {
   @override
   bool get isInitialized => _isInitialized;
 
+  @override
+  PlayerState get state {
+    switch (_audioPlayer?.processingState) {
+      case just_audio.ProcessingState.idle:
+      case null:
+        return PlayerState.idle;
+      case just_audio.ProcessingState.loading:
+      case just_audio.ProcessingState.buffering:
+        return PlayerState.loading;
+      case just_audio.ProcessingState.ready:
+        return (_audioPlayer?.playing ?? false)
+            ? PlayerState.playing
+            : PlayerState.paused;
+      case just_audio.ProcessingState.completed:
+        return PlayerState.completed;
+    }
+  }
+
+  @override
+  Future<bool> resumeAndVerify({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    await play();
+    return isPlaying;
+  }
+
   // ✅ 实现基类的抽象getter
   @override
   Stream<PlayerState> get playbackStateStream => playbackStateController.stream;

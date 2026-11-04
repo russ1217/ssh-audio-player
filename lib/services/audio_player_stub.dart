@@ -43,6 +43,16 @@ class AudioPlayerService extends AudioPlayerServiceBase {
   @override
   int get currentIndex => 0;
 
+  @override
+  PlayerState get state => PlayerState.idle;
+
+  @override
+  Future<bool> resumeAndVerify({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    return false;
+  }
+
   AudioPlayerService() {
     _initialize();
   }

@@ -14,13 +14,19 @@ class StreamingAudioService {
   // SSH 断开回调
   Function()? onSshDisconnected;
 
+  /// 流式服务是否仍在运行（HTTP 服务 + 流式 SSH 连接都可用）
+  bool get isRunning => _server != null && _streamingSshClient != null;
+
+  /// 当前流式播放地址
+  String? get streamUrl => _port == null ? null : 'http://127.0.0.1:$_port/stream';
+
   /// 启动流式服务并返回播放 URL
-  /// [sshClient] SSH 客户端连接
+  /// [sshClient] 旧版兼容参数（实际数据传输使用内部的独立连接）
   /// [remotePath] 远程文件路径
   /// [fileSize] 文件大小（可选，会自动获取）
   /// [sshConfig] SSH 配置（用于创建独立的流式连接）
   Future<String> startStreaming({
-    required SSHClient sshClient,
+    SSHClient? sshClient,
     required String remotePath,
     required Future<SSHClient> Function() createNewSshClient, // 工厂函数：创建新的 SSH 连接
     int? fileSize,

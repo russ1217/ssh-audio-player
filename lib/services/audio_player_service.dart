@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart' hide PlayerState;
@@ -35,6 +34,16 @@ class _DesktopAudioPlayerService extends AudioPlayerServiceBase {
   
   @override
   int get currentIndex => 0;
+
+  @override
+  PlayerState get state => PlayerState.idle;
+
+  @override
+  Future<bool> resumeAndVerify({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    return false;
+  }
 
   // ✅ 实现基类的抽象Stream getter（桌面平台返回空流）
   @override
@@ -139,6 +148,14 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     children: [],
   );
 
+  // ✅ 音频会话与打断监听
+  AudioSession? _audioSession;
+  StreamSubscription<AudioInterruptionEvent>? _interruptionSubscription;
+  StreamSubscription<void>? _noisySubscription;
+
+  // ✅ 最近一次广播的播放器状态
+  PlayerState _state = PlayerState.idle;
+
   // 流控制器
   final _playbackStateController = StreamController<PlayerState>.broadcast();
   final _positionController = StreamController<Duration>.broadcast();
@@ -168,6 +185,8 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   int get playlistLength => _playlist.length;
   @override
   bool get isInitialized => _isInitialized;
+  @override
+  PlayerState get state => _state;
 
   _MobileAudioPlayerService() {
     _initialize();
@@ -191,6 +210,17 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
 
   @override
   Future<void> dispose() async {
+    await _interruptionSubscription?.cancel();
+    await _noisySubscription?.cancel();
+    _interruptionSubscription = null;
+    _noisySubscription = null;
+
+    try {
+      await _audioSession?.setActive(false);
+    } catch (e) {
+      debugPrint('⚠️ 释放音频会话失败（可忽略）: $e');
+    }
+
     if (_audioPlayer != null) {
       await _audioPlayer!.dispose();
     }
@@ -203,6 +233,10 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
 
   Future<void> _initialize() async {
     try {
+      // ✅ 关键修复：必须先把音频会话配置成 music，否则来电、其他应用播报等
+      // 抢占音频焦点后，再次激活音频会话可能失败，表现就是"按播放键没反应"
+      await _configureAudioSession();
+
       _audioPlayer = AudioPlayer();
       _setupListeners();
       _isInitialized = true;
@@ -214,13 +248,98 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     }
   }
 
+  /// 配置音频会话，并监听来电、其他应用抢占焦点、拔出耳机等系统打断事件
+  Future<void> _configureAudioSession() async {
+    try {
+      _audioSession = await AudioSession.instance;
+      await _audioSession!.configure(const AudioSessionConfiguration.music());
+      debugPrint('✅ 音频会话已配置为 music');
+
+      // 来电 / 其他应用播放 → 系统会通过中断事件通知，这里主动暂停
+      _interruptionSubscription = _audioSession!.interruptionEventStream.listen(
+        (event) {
+          debugPrint('🎧 音频中断事件: begin=${event.begin}, type=${event.type}');
+          // 中断结束时（begin=false）不自动恢复播放，统一由用户点播放键恢复
+          if (event.begin) {
+            _pauseByInterruption();
+          }
+        },
+        onError: (Object e) {
+          debugPrint('⚠️ 音频中断监听异常: $e');
+        },
+      );
+
+      // 拔出耳机 / 蓝牙断连
+      _noisySubscription = _audioSession!.becomingNoisyEventStream.listen(
+        (_) {
+          debugPrint('🎧 音频输出设备已断开（becoming noisy），暂停播放');
+          _pauseByInterruption();
+        },
+        onError: (Object e) {
+          debugPrint('⚠️ becomingNoisy 监听异常: $e');
+        },
+      );
+    } catch (e) {
+      debugPrint('⚠️ 配置音频会话失败（可忽略）: $e');
+    }
+  }
+
+  /// 系统打断时立即暂停，并广播状态，保证界面与实际播放状态一致
+  void _pauseByInterruption() {
+    final player = _audioPlayer;
+    if (!_isInitialized || player == null) return;
+    if (!player.playing) {
+      debugPrint('ℹ️ 播放器当前并未在播放，忽略打断暂停');
+      return;
+    }
+
+    // 打断回调中不能阻塞，直接发送暂停请求
+    player.pause().catchError((Object e) {
+      debugPrint('⚠️ 打断暂停失败: $e');
+    });
+    _broadcastState(PlayerState.paused);
+  }
+
+  /// 广播播放器状态（内部统一入口，便于同步 _state）
+  void _broadcastState(PlayerState newState) {
+    _state = newState;
+    if (!_playbackStateController.isClosed) {
+      _playbackStateController.add(newState);
+    }
+  }
+
+  /// 激活音频会话（带重试）
+  ///
+  /// 来电刚结束时系统可能还没把音频焦点还回来，此时激活会失败；
+  /// 必须重试几次，否则 just_audio 会直接放弃本次播放请求（静默无声）。
+  Future<bool> _ensureAudioSessionActive({int retries = 3}) async {
+    for (var attempt = 0; attempt <= retries; attempt++) {
+      try {
+        final session = _audioSession ?? await AudioSession.instance;
+        _audioSession = session;
+        if (await session.setActive(true)) {
+          return true;
+        }
+        debugPrint('⚠️ 激活音频会话失败（第 ${attempt + 1} 次）');
+      } catch (e) {
+        debugPrint('⚠️ 激活音频会话异常（第 ${attempt + 1} 次）: $e');
+      }
+
+      if (attempt < retries) {
+        await Future.delayed(const Duration(milliseconds: 400));
+      }
+    }
+    debugPrint('❌ 音频会话激活失败，本次播放可能无声');
+    return false;
+  }
+
   void _setupListeners() {
     if (_audioPlayer == null) return;
 
-    // ✅ 关键修复：监听播放器状态变化并广播到 Stream
+    // ✅ 监听播放器状态变化并广播到 Stream
     _audioPlayer!.playerStateStream.listen((state) {
       debugPrint('📊 just_audio 状态变化: processingState=${state.processingState}, playing=${state.playing}');
-      
+
       PlayerState mappedState;
       switch (state.processingState) {
         case ProcessingState.idle:
@@ -234,30 +353,34 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
           mappedState = state.playing ? PlayerState.playing : PlayerState.paused;
           break;
         case ProcessingState.completed:
-          mappedState = PlayerState.completed;
           _completeController.add(null); // 保留原有的完成事件
+          mappedState = PlayerState.completed;
           break;
       }
-      
-      // 广播状态到 Stream
-      if (!_playbackStateController.isClosed) {
-        _playbackStateController.add(mappedState);
-        debugPrint('📻 广播播放器状态: $mappedState');
-      }
+
+      _broadcastState(mappedState);
+      debugPrint('📻 广播播放器状态: $mappedState');
+    }, onError: (Object e, StackTrace stackTrace) {
+      // 流式播放时底层数据源断开（HTTP 流失效、SSH 断网等）会走到这里，
+      // 必须把状态同步出去，否则界面会停在"播放中"，用户点播放键就变成暂停
+      debugPrint('❌ 播放器状态流异常: $e');
+      _broadcastState(PlayerState.paused);
     });
 
     _audioPlayer!.positionStream.listen((position) {
-      _positionController.add(position);
+      if (!_positionController.isClosed) {
+        _positionController.add(position);
+      }
     });
 
     _audioPlayer!.durationStream.listen((duration) {
-      if (duration != null) {
+      if (duration != null && !_durationController.isClosed) {
         _durationController.add(duration);
       }
     });
 
     _audioPlayer!.currentIndexStream.listen((index) {
-      if (index != null) {
+      if (index != null && !_currentIndexController.isClosed) {
         _currentIndexController.add(index);
       }
     });
@@ -270,14 +393,8 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     try {
       debugPrint('🎵 准备播放文件: $filePath');
       
-      // ✅ 关键修复：在播放前激活音频会话（解决冷启动无声问题）
-      try {
-        final session = await AudioSession.instance;
-        await session.setActive(true);
-        debugPrint('✅ 音频会话已激活');
-      } catch (e) {
-        debugPrint('⚠️ 激活音频会话失败: $e');
-      }
+      // ✅ 关键修复：在播放前激活音频会话（解决冷启动/打断后无声问题）
+      await _ensureAudioSessionActive();
       
       // 检查文件是否存在
       final file = File(filePath);
@@ -298,8 +415,7 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
       debugPrint('🎵 文件加载成功，持续时间: ${_audioPlayer!.duration}');
       
       debugPrint('🎵 正在启动播放...');
-      // 使用 play() 但不等待它完成
-      await _audioPlayer!.play();
+      await play();
       debugPrint('🎵 播放命令已发送');
       
       // ✅ 关键修复：延迟检查播放状态，便于调试
@@ -333,7 +449,7 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
       
       await _audioPlayer!.setUrl(url);
       debugPrint('🎵 URL 加载成功，持续时间: ${_audioPlayer!.duration}');
-      await _audioPlayer!.play();
+      await play();
       debugPrint('🎵 播放命令已发送');
     } catch (e, stackTrace) {
       debugPrint('❌ 播放 URL 失败: $e');
@@ -371,37 +487,94 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   @override
   Future<void> play() async {
     if (!_isInitialized || _audioPlayer == null) return;
-    
-    debugPrint('▶️ 调用 just_audio.play()...');
-    await _audioPlayer!.play();
-    debugPrint('✅ just_audio.play() 调用完成, playing=${_audioPlayer!.playing}');
-    
-    // ✅ 立即广播播放状态
-    if (!_playbackStateController.isClosed) {
-      _playbackStateController.add(PlayerState.playing);
-      debugPrint('📻 强制广播播放状态: playing');
+
+    // ✅ 关键修复：播放前先确保音频会话处于激活状态
+    // （被打断后会话可能已失效，不重新激活底层不会出声）
+    await _ensureAudioSessionActive();
+
+    debugPrint('▶️ 发送播放请求...');
+    _broadcastState(PlayerState.playing);
+
+    // ⚠️ 关键：just_audio 的 play() 返回的 Future 要等到"暂停/播放结束"才完成，
+    // 这里绝不能 await，否则调用方会被长时间挂起（表现出来就是按了播放键没反应）
+    _audioPlayer!.play().catchError((Object e) {
+      debugPrint('❌ just_audio.play() 异常: $e');
+      if (!(_audioPlayer?.playing ?? false)) {
+        _broadcastState(PlayerState.paused);
+      }
+    });
+    debugPrint('✅ 播放请求已发送, playing=${_audioPlayer!.playing}');
+  }
+
+  @override
+  Future<bool> resumeAndVerify({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    if (!_isInitialized || _audioPlayer == null) return false;
+    final player = _audioPlayer!;
+
+    // 已经在播放且数据源仍然有效，直接认为恢复成功
+    if (player.playing && player.processingState != ProcessingState.idle) {
+      debugPrint('✅ 播放器已在播放中，无需恢复');
+      return true;
     }
+
+    await play();
+
+    // ✅ 轮询校验是否真正开始播放：
+    // - player.playing 变回 false：音频会话激活失败，底层直接放弃了本次播放
+    // - processingState 回到 idle：流式数据源已失效（需要上层重建音频流）
+    final deadline = DateTime.now().add(timeout);
+    var lastPosition = player.position;
+
+    while (DateTime.now().isBefore(deadline)) {
+      await Future.delayed(const Duration(milliseconds: 200));
+
+      if (!player.playing) {
+        debugPrint('❌ 播放请求被底层回滚（音频会话激活失败）');
+        return false;
+      }
+      if (player.processingState == ProcessingState.idle) {
+        debugPrint('❌ 播放器数据源已失效（回到 idle 状态）');
+        return false;
+      }
+      if (player.position > lastPosition) {
+        debugPrint('✅ 播放已恢复，当前位置: ${player.position}');
+        return true;
+      }
+      lastPosition = player.position;
+    }
+
+    final ok = player.playing && player.processingState != ProcessingState.idle;
+    debugPrint(ok ? '⚠️ 播放器已进入播放状态但位置未推进' : '❌ 恢复播放超时');
+    return ok;
   }
 
   @override
   Future<void> pause() async {
     if (!_isInitialized || _audioPlayer == null) return;
-    
+
     debugPrint('⏸️ 调用 just_audio.pause()...');
-    await _audioPlayer!.pause();
-    debugPrint('✅ just_audio.pause() 调用完成, playing=${_audioPlayer!.playing}');
-    
-    // ✅ 立即广播暂停状态
-    if (!_playbackStateController.isClosed) {
-      _playbackStateController.add(PlayerState.paused);
-      debugPrint('📻 强制广播暂停状态: paused');
+    try {
+      await _audioPlayer!.pause();
+    } catch (e) {
+      debugPrint('⚠️ 暂停失败: $e');
     }
+    debugPrint('✅ just_audio.pause() 调用完成, playing=${_audioPlayer!.playing}');
+
+    // ✅ 立即广播暂停状态
+    _broadcastState(PlayerState.paused);
   }
 
   @override
   Future<void> stop() async {
     if (!_isInitialized || _audioPlayer == null) return;
-    await _audioPlayer!.stop();
+    try {
+      await _audioPlayer!.stop();
+    } catch (e) {
+      debugPrint('⚠️ 停止播放失败: $e');
+    }
+    _broadcastState(PlayerState.idle);
   }
 
   @override

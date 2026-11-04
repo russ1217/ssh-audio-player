@@ -84,48 +84,27 @@ void _initializeMediaControlListener() {
         
         switch (action) {
           case 'play':
-            // ✅ 关键修复：play 命令应该明确执行播放操作
+            // ✅ 关键修复：play 是明确指令，直接按"实际播放状态"判断，不依赖界面状态
             debugPrint('▶️ 执行播放命令');
-            debugPrint('🔍 当前状态: isPlaying=${_globalAppProvider!.isPlaying}, hasCurrentFile=${_globalAppProvider!.currentPlayingFile != null}');
-            
-            // ✅ 严格检查1：只有在未播放且有文件时才考虑播放
-            if (!_globalAppProvider!.isPlaying && _globalAppProvider!.currentPlayingFile != null) {
-              // ✅ 严格检查2：如果用户主动暂停，需要判断这个play命令的来源
-              // - 如果是用户通过UI（通知栏、蓝牙设备）点击播放 → 应该执行
-              // - 如果是系统误触发（其他应用退出导致） → 应该忽略
-              
-              // 由于Native层无法区分这两种情况，我们采用保守策略：
-              // 如果用户主动暂停，只有当 isSystemForced=false 时才执行播放
-              // （isSystemForced=false 表示这是用户主动触发的命令，而非系统强制）
-              
-              // 但实际上，音频焦点恢复时Native层不会发送play命令
-              // 所以这里的play命令很可能是用户通过UI触发的
-              // 为了保险起见，我们仍然允许执行，但记录日志以便调试
-              
-              debugPrint('✅ 满足播放条件，执行播放');
-              _globalAppProvider!.togglePlayPause();
-            } else if (_globalAppProvider!.isPlaying) {
+            debugPrint('🔍 当前状态: isPlaying=${_globalAppProvider!.isPlaying}, isActuallyPlaying=${_globalAppProvider!.isActuallyPlaying}, hasCurrentFile=${_globalAppProvider!.currentPlayingFile != null}');
+
+            if (_globalAppProvider!.currentPlayingFile == null) {
+              debugPrint('⚠️ 没有正在播放的文件，忽略 play 命令（可能是误触发）');
+            } else if (_globalAppProvider!.isActuallyPlaying) {
               debugPrint('⚠️ 已经在播放中，忽略 play 命令');
             } else {
-              debugPrint('⚠️ 没有正在播放的文件，忽略 play 命令（可能是误触发）');
+              debugPrint('✅ 执行恢复播放');
+              _globalAppProvider!.resumeFromControl();
             }
             break;
           case 'pause':
             // ✅ 关键修复：区分用户主动暂停和系统强制暂停
             if (isSystemForced) {
               debugPrint('⏸️ 执行系统强制暂停命令');
-              if (_globalAppProvider!.isPlaying) {
-                _globalAppProvider!.pauseBySystem();
-              } else {
-                debugPrint('⚠️ 已经暂停，忽略 pause 命令');
-              }
+              _globalAppProvider!.pauseBySystem();
             } else {
               debugPrint('⏸️ 执行用户主动暂停命令');
-              if (_globalAppProvider!.isPlaying) {
-                _globalAppProvider!.togglePlayPause();
-              } else {
-                debugPrint('⚠️ 已经暂停，忽略 pause 命令');
-              }
+              _globalAppProvider!.pauseFromControl();
             }
             break;
           case 'toggle_play_pause':
@@ -387,7 +366,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
               borderRadius: BorderRadius.circular(12),
             ),
           ),
-          navigationBarTheme: NavigationBarThemeData(
+          navigationBarTheme: const NavigationBarThemeData(
             elevation: 8,
             labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
           ),

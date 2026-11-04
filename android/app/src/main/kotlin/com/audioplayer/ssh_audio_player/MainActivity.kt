@@ -144,12 +144,19 @@ class MainActivity : FlutterActivity() {
         mediaControlReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.getStringExtra("action")
-                println("📡 MainActivity 收到媒体控制命令: $action")
-                
+                // ✅ 关键修复：必须把系统强制标志一起转发，
+                // 否则来电/音频焦点丢失导致的暂停会被当成"用户主动暂停"，
+                // 影响后续恢复播放的判断
+                val isSystemForced = intent?.getBooleanExtra("isSystemForced", false) ?: false
+                println("📡 MainActivity 收到媒体控制命令: $action (isSystemForced=$isSystemForced)")
+
                 // 通过 MethodChannel 将命令转发到 Flutter 层
                 flutterEngine?.dartExecutor?.binaryMessenger?.let { messenger ->
                     val channel = MethodChannel(messenger, "com.audioplayer.ssh_audio_player/media_control")
-                    channel.invokeMethod("onMediaControl", mapOf("action" to action))
+                    channel.invokeMethod("onMediaControl", mapOf(
+                        "action" to action,
+                        "isSystemForced" to isSystemForced
+                    ))
                 }
             }
         }

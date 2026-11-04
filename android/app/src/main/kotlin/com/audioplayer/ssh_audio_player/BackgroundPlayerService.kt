@@ -296,6 +296,8 @@ class BackgroundPlayerService : Service() {
                 
                 audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(audioAttributes)
+                    // ✅ 降低音量场景（导航播报等）选择暂停而不是压低音量
+                    .setWillPauseWhenDucked(true)
                     .setOnAudioFocusChangeListener { focusChange ->
                         handleAudioFocusChange(focusChange)
                     }
@@ -357,6 +359,7 @@ class BackgroundPlayerService : Service() {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 // ✅ 重新获得音频焦点（例如电话结束）
                 Log.d(TAG, "🎯 重新获得音频焦点")
+                hasAudioFocus = true
                 // 注意：这里不自动恢复播放，需要用户手动操作
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
@@ -367,12 +370,15 @@ class BackgroundPlayerService : Service() {
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 // ✅ 暂时失去音频焦点（例如来电）
-                Log.d(TAG, "🎯 暂时失去音频焦点，发送暂停命令（系统强制）")
+                // ✅ 关键修复：这里绝对不能放弃音频焦点！
+                // 一旦放弃，来电结束后系统不会再把焦点还给我们，
+                // 用户按播放键时重新申请焦点可能失败，导致永远无法恢复播放。
+                Log.d(TAG, "🎯 暂时失去音频焦点，发送暂停命令（系统强制，保留焦点请求）")
                 handleMediaControl("pause", isSystemForced = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // ✅ 暂时失去音频焦点但可以降低音量（例如导航提示）
-                Log.d(TAG, "🎯 暂时失去音频焦点(可降低音量)，发送暂停命令（系统强制）")
+                Log.d(TAG, "🎯 暂时失去音频焦点(可降低音量)，发送暂停命令（系统强制，保留焦点请求）")
                 // 选择暂停以确保不打扰用户
                 handleMediaControl("pause", isSystemForced = true)
             }
@@ -391,18 +397,19 @@ class BackgroundPlayerService : Service() {
             // ✅ 关键修复：在播放前请求音频焦点
             if (action == "play") {
                 if (!requestAudioFocus()) {
-                    Log.w(TAG, "⚠️ 无法获取音频焦点，取消播放命令")
-                    return
-                }
-                
-                // ✅ 额外保护：检查当前是否真的应该播放
-                // 如果刚刚因为失去音频焦点而暂停，不应该立即恢复
-                if (!isCurrentlyPlaying) {
-                    Log.d(TAG, "ℹ️ 当前未处于播放状态，但仍允许播放命令（由用户主动触发）")
+                    // ✅ 关键修复：即使申请焦点失败也要把播放命令转发给 Flutter 层，
+                    // 由 just_audio / audio_session 再次尝试激活音频会话。
+                    // 旧实现在这里直接 return，导致用户按播放键"没有任何反应"。
+                    Log.w(TAG, "⚠️ 音频焦点申请失败，仍转发播放命令（由 Flutter 层重新激活音频会话）")
                 }
             } else if (action == "pause" || action == "stop") {
-                // 暂停或停止时放弃音频焦点
-                abandonAudioFocus()
+                // ✅ 关键修复：系统强制暂停（来电/焦点丢失）时不要放弃焦点，
+                // 否则来电结束后拿不回焦点，用户按播放键也无法恢复播放。
+                if (isSystemForced) {
+                    Log.d(TAG, "ℹ️ 系统强制暂停，保留音频焦点以便来电结束后恢复")
+                } else {
+                    abandonAudioFocus()
+                }
             }
             
             // ✅ 更新防抖时间戳
