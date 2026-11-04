@@ -48,8 +48,12 @@ android {
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
         multiDexEnabled true
-        ndk {
-            abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64'
+        // --split-per-abi 构建时由 Flutter Gradle 插件配置 splits.abi，
+        // 此处不能再设置 abiFilters，否则两者冲突导致构建失败
+        if (!project.findProperty('split-per-abi')?.toString()?.toBoolean()) {
+            ndk {
+                abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64'
+            }
         }
     }
 
