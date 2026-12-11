@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
-import 'package:dartssh2/dartssh2.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/ssh_config.dart';
 import '../models/media_file.dart';
@@ -17,6 +16,7 @@ import '../services/streaming_audio_service.dart';
 import '../services/background_service.dart';
 import '../services/storage_permission_service.dart';
 import '../services/network_monitor_service.dart';
+import '../services/audio_cache_service.dart';
 
 class AppProvider extends ChangeNotifier {
   final SSHService _sshService = SSHService();
@@ -56,11 +56,12 @@ class AppProvider extends ChangeNotifier {
   PlaylistRepeatMode _repeatMode = PlaylistRepeatMode.off; // 默认正常播放
   List<int> _shuffleIndices = []; // 随机播放时的索引映射
 
-  // 后台预下载
-  final Map<String, String> _downloadCache = {}; // 文件路径 -> 本地路径
-  bool _isPredownloading = false;
-  int _predownloadIndex = -1;
-  int _predownloadMaxIndex = 0; // 预下载的最大索引
+  // 音频预缓存：当前曲目 + 下一条曲目
+  late final AudioCacheService _cacheService = AudioCacheService(_sshService);
+  bool _isPrecaching = false;
+  int _precacheToken = 0; // 每轮预缓存的令牌，用于作废旧轮次
+  int _cacheFileCount = 0;
+  bool _isPlayingFromCache = false; // 当前播放源是否为本地缓存文件
 
   // 播放器状态
   bool _isPlaying = false;
@@ -101,6 +102,8 @@ class AppProvider extends ChangeNotifier {
   }
 
   Future<void> _init() async {
+    await _cacheService.init();
+    _cacheFileCount = _cacheService.fileCount;
     await _loadSSHConfigs();
     _setupSSHHeartbeatListener();
     _setupAudioPlayerListeners();
@@ -205,6 +208,13 @@ class AppProvider extends ChangeNotifier {
             await _resumePlaybackAfterReconnect();
           }
         }
+
+        // ✅ 网络恢复后补齐预缓存（当前曲目 + 下一条）
+        // 延迟启动，避免与恢复播放争夺带宽
+        Future.delayed(const Duration(seconds: 15), () {
+          if (!_isPlaying || _currentPlayingFile == null) return;
+          unawaited(_startPrecaching());
+        });
       } else {
         debugPrint('⚠️ SSH重连失败或无配置（已尝试 $maxRetries 次），将由心跳检测继续重试');
         _isSSHConnected = false;
@@ -432,7 +442,8 @@ class AppProvider extends ChangeNotifier {
     
     _isPlaying = false;
     _currentPlayingFile = null;
-    _stopPredownloading();
+    _isPlayingFromCache = false;
+    _stopPrecaching();
     
     // ✅ 关键修复：停止播放时清除所有恢复标志
     _userManuallyPaused = false;
@@ -970,6 +981,9 @@ class AppProvider extends ChangeNotifier {
       return;
     }
 
+    // ✅ 切歌前取消上一轮预缓存，避免继续为旧曲目占用带宽
+    _stopPrecaching();
+
     // ✅ 关键修复：确保前台服务已启动（首次播放时）
     await _ensureForegroundServiceStarted();
 
@@ -1002,11 +1016,23 @@ class AppProvider extends ChangeNotifier {
       if (_isLocalMode) {
         // 本地文件模式：直接播放本地文件
         debugPrint('📁 本地模式：直接播放文件 ${file.path}');
+        _isPlayingFromCache = false;
         await _audioPlayerService.playFile(file.path, isVideo: file.isVideo);
       } else {
-        // SSH远程模式：使用流式播放
-        debugPrint('🌐 SSH模式：启动 HTTP 流式服务...');
-        await _playMediaStreaming(file);
+        // SSH 远程模式：优先使用本地缓存，未命中再走流式播放
+        final cachedPath = await _cacheService.getCachedPath(file.path);
+        if (cachedPath != null) {
+          debugPrint('💾 命中本地缓存，直接播放: $cachedPath');
+          _isPlayingFromCache = true;
+          await _audioPlayerService.playUrl(
+            Uri.file(cachedPath).toString(),
+            isVideo: file.isVideo,
+          );
+        } else {
+          _isPlayingFromCache = false;
+          debugPrint('🌐 SSH模式：启动 HTTP 流式服务...');
+          await _playMediaStreaming(file);
+        }
       }
 
       // 等待播放器就绪（解决首次播放无声问题）
@@ -1019,9 +1045,8 @@ class AppProvider extends ChangeNotifier {
         // ✅ 更新播放状态为播放中
         _updateMediaSessionPlaybackState(isPlaying: true);
         
-        // ✅ 关键修复：由于统一使用流式播放，不再需要预下载
-        // 流式播放会边下边播，预下载已无意义
-        debugPrint('📌 使用${_isLocalMode ? "本地" : "流式"}播放，无需预下载');
+        // 播放稳定后启动预缓存（当前曲目 + 下一条），避免与首播抢占带宽
+        _schedulePrecachingAfterPlayback(file);
       } else {
         debugPrint('⚠️ 播放器未就绪，尝试重新播放');
         await _audioPlayerService.play();
@@ -1066,71 +1091,86 @@ class AppProvider extends ChangeNotifier {
     await _audioPlayerService.playUrl(streamUrl, isVideo: isVideo);
   }
 
-  /// 开始后台预下载（最多预下载当前曲目后3个）
-  void _startPredownloading() {
-    if (_isPredownloading) {
-      debugPrint('⚠️ 预下载正在进行中，跳过');
-      return;
-    }
-    
-    // 计算需要预下载的范围：从 currentIndex + 1 开始，最多3个
-    final startDownloadIndex = _currentIndex + 1;
-    final maxDownloadIndex = startDownloadIndex + 3; // 最多下载后面3个
-    
-    if (startDownloadIndex >= _playlist.length) {
-      debugPrint('✅ 已经是最后一个曲目，无需预下载');
-      return;
-    }
-    
-    _predownloadIndex = startDownloadIndex;
-    _predownloadMaxIndex = maxDownloadIndex.clamp(0, _playlist.length);
-    debugPrint('🚀 开始预下载: 索引 $_predownloadIndex 到 $_predownloadMaxIndex');
-    _predownloadNext();
+  /// 播放稳定后延迟启动预缓存，避免与首播抢占带宽
+  void _schedulePrecachingAfterPlayback(MediaFile file) {
+    if (_isLocalMode) return;
+    Future.delayed(const Duration(seconds: 5), () {
+      if (_currentPlayingFile?.path != file.path || !_isPlaying) return;
+      unawaited(_startPrecaching());
+    });
   }
 
-  /// 预下载下一个文件（限制最多3个）
-  Future<void> _predownloadNext() async {
-    // 检查是否超出预下载范围或播放列表范围
-    if (_predownloadIndex >= _predownloadMaxIndex || _predownloadIndex >= _playlist.length) {
-      _isPredownloading = false;
-      debugPrint('✅ 预下载完成（已达到限制）');
+  /// 启动预缓存：先缓存当前曲目，再缓存下一条曲目
+  ///
+  /// 目的：网络短暂中断时，当前曲目与下一条仍可继续播放。
+  /// 下载任务串行执行，带宽不足时 AudioCacheService 会主动中止本轮缓存。
+  Future<void> _startPrecaching() async {
+    if (_isLocalMode) return;
+    if (!_networkMonitor.isConnected) {
+      debugPrint('⚠️ 当前无网络，跳过预缓存');
+      return;
+    }
+    if (_isPrecaching) {
+      debugPrint('ℹ️ 预缓存已在运行，跳过');
       return;
     }
 
-    _isPredownloading = true;
-    final nextFile = _playlist[_predownloadIndex];
-
-    // 检查是否已缓存
-    if (_downloadCache.containsKey(nextFile.path)) {
-      debugPrint('✅ 文件已缓存: ${nextFile.name} (索引: $_predownloadIndex)');
-      _predownloadIndex++;
-      _isPredownloading = false;
-      _predownloadNext();
-      return;
+    // 预缓存依赖 SSH 连接（从缓存播放时可能已断开）
+    if (_sshService.getClient() == null) {
+      final reconnected = await _sshService.checkAndReconnectIfNeeded();
+      if (!reconnected) {
+        debugPrint('⚠️ SSH 不可用，跳过预缓存');
+        return;
+      }
     }
 
+    final targets = <MediaFile>[];
+    final current = _currentPlayingFile;
+    if (current != null && current.isSSHFile) targets.add(current);
+
+    final nextIndex = _getNextIndex();
+    if (nextIndex != null && nextIndex != _currentIndex) {
+      final next = _playlist[nextIndex];
+      if (next.isSSHFile && next.path != current?.path) targets.add(next);
+    }
+    if (targets.isEmpty) return;
+
+    _isPrecaching = true;
+    final token = ++_precacheToken;
     try {
-      debugPrint('⬇️ 后台预下载: ${nextFile.name} (索引: $_predownloadIndex/$_predownloadMaxIndex)');
-      final fileData = await _sshService.readFile(nextFile.path);
-      final tempFile = await _createTempFile(fileData, nextFile.name);
-      _downloadCache[nextFile.path] = tempFile.path;
-      debugPrint('✅ 预下载完成: ${nextFile.name}');
-
-      // 继续下载下一个
-      _predownloadIndex++;
-      _isPredownloading = false;
-      _predownloadNext();
-    } catch (e) {
-      debugPrint('❌ 预下载失败: ${nextFile.name}: $e');
-      _isPredownloading = false;
+      for (final file in targets) {
+        if (token != _precacheToken) break; // 已被新一轮或停止操作作废
+        if (_isLocalMode) break;
+        if (!_networkMonitor.isConnected) {
+          debugPrint('⚠️ 网络已断开，停止预缓存');
+          break;
+        }
+        if (await _cacheService.hasCache(file.path)) {
+          debugPrint('✅ 已有缓存，跳过: ${file.name}');
+          continue;
+        }
+        debugPrint('⬇️ 预缓存: ${file.name}');
+        final ok = await _cacheService.scheduleCache(file.path);
+        if (!ok) {
+          debugPrint('⚠️ 预缓存未完成（带宽不足/网络中断/任务取消），结束本轮');
+          break;
+        }
+      }
+    } finally {
+      // 只有仍属当前轮次时才清除运行标志，避免误清新一轮的状态
+      if (token == _precacheToken) {
+        _isPrecaching = false;
+        _cacheFileCount = _cacheService.fileCount;
+        notifyListeners();
+      }
     }
   }
 
-  /// 停止预下载
-  void _stopPredownloading() {
-    _isPredownloading = false;
-    _predownloadIndex = -1;
-    _predownloadMaxIndex = 0;
+  /// 停止预缓存并取消进行中的下载
+  void _stopPrecaching() {
+    _precacheToken++; // 作废进行中的轮次
+    _isPrecaching = false;
+    _cacheService.cancelAll();
   }
 
   /// 等待播放器就绪（解决首次播放无声问题）
@@ -1276,6 +1316,15 @@ class AppProvider extends ChangeNotifier {
       // 本地文件：直接恢复
       await _audioPlayerService.play();
       _isPlaying = true;
+    } else if (_isPlayingFromCache) {
+      // ✅ 当前播放源是本地缓存：网络是否可用都不影响恢复
+      final resumed = await _audioPlayerService.resumeAndVerify();
+      if (resumed) {
+        _isPlaying = true;
+      } else {
+        debugPrint('⚠️ 缓存播放源无法恢复，重新加载缓存...');
+        _isPlaying = await _restartStreamingPlayback(file, resumePosition);
+      }
     } else if (_streamingService.isRunning) {
       // ✅ 来电/暂停等打断：音频流仍然有效，优先直接恢复
       final resumed = await _audioPlayerService.resumeAndVerify();
@@ -1306,28 +1355,44 @@ class AppProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// ✅ 重建 SSH 流式播放，并在 [restorePosition] 处恢复播放
+  /// ✅ 重建播放并在 [restorePosition] 处恢复
   ///
-  /// 用于：断网重连、流式服务已停止、来电打断后音频流已失效等场景。
+  /// 优先级：本地缓存 > SSH 流式重建。
+  /// 网络中断时缓存可直接恢复，无需等待 SSH 重连。
   Future<bool> _restartStreamingPlayback(
     MediaFile file,
     Duration restorePosition,
   ) async {
-    debugPrint('🔄 重建流式播放: ${file.name}, 恢复位置: $restorePosition');
+    debugPrint('🔄 重建播放: ${file.name}, 恢复位置: $restorePosition');
 
-    // 1. 确保 SSH 连接可用（内部已做超时与异常保护）
+    // 1. 优先使用本地缓存（网络中断时也能立即恢复）
+    final cachedPath = await _cacheService.getCachedPath(file.path);
+    if (cachedPath != null) {
+      debugPrint('💾 命中缓存，使用本地副本恢复: $cachedPath');
+      _isPlayingFromCache = true;
+      if (await _loadAndResume(
+        Uri.file(cachedPath).toString(),
+        file,
+        restorePosition,
+      )) {
+        return true;
+      }
+      debugPrint('⚠️ 缓存恢复失败，回退到 SSH 流式重建');
+    }
+
+    // 2. 确保 SSH 连接可用（内部已做超时与异常保护）
     final sshReady = await _ensureSSHConnection();
     if (!sshReady) {
-      debugPrint('❌ SSH 连接不可用，无法重建流式播放');
+      debugPrint('❌ SSH 连接不可用，且无可用缓存，无法恢复播放');
       return false;
     }
 
     try {
-      // 2. 先完全停止旧的流式服务，避免端口/连接冲突
+      // 3. 先完全停止旧的流式服务，避免端口/连接冲突
       await _streamingService.stop();
       await Future.delayed(const Duration(milliseconds: 300));
 
-      // 3. 重新启动流式服务
+      // 4. 重新启动流式服务
       final fileSize =
           file.size ?? await _sshService.getFileSize(file.path) ?? 0;
       final streamUrl = await _streamingService.startStreaming(
@@ -1337,14 +1402,27 @@ class AppProvider extends ChangeNotifier {
         createNewSshClient: _sshService.createNewConnection,
       );
       debugPrint('🎵 新的流式地址: $streamUrl');
+      _isPlayingFromCache = false;
 
-      // 4. 加载音频流但不自动播放
-      await _audioPlayerService.setUrlWithoutPlay(
-        streamUrl,
-        isVideo: file.isVideo,
-      );
+      return _loadAndResume(streamUrl, file, restorePosition);
+    } catch (e, stackTrace) {
+      debugPrint('❌ 重建流式播放异常: $e');
+      debugPrint('📚 堆栈: $stackTrace');
+      return false;
+    }
+  }
 
-      // 5. 等待播放器解析出时长（说明数据源已就绪）
+  /// 加载 [url]（本地缓存或 HTTP 流）、等待就绪、seek 到断点并校验播放
+  Future<bool> _loadAndResume(
+    String url,
+    MediaFile file,
+    Duration restorePosition,
+  ) async {
+    try {
+      // 1. 加载数据源但不自动播放
+      await _audioPlayerService.setUrlWithoutPlay(url, isVideo: file.isVideo);
+
+      // 2. 等待播放器解析出时长（说明数据源已就绪）
       var waited = 0;
       const checkInterval = 200;
       const maxWait = 15000;
@@ -1357,20 +1435,20 @@ class AppProvider extends ChangeNotifier {
         debugPrint('⚠️ 等待播放器就绪超时，仍然尝试 seek + 播放');
       }
 
-      // 6. seek 到断点
+      // 3. seek 到断点
       if (restorePosition > Duration.zero) {
         await _audioPlayerService.seek(restorePosition);
         await Future.delayed(const Duration(milliseconds: 300));
       }
 
-      // 7. 真正开始播放并校验
+      // 4. 真正开始播放并校验
       final resumed = await _audioPlayerService.resumeAndVerify(
         timeout: const Duration(seconds: 8),
       );
-      debugPrint(resumed ? '✅ 流式播放已恢复' : '❌ 流式播放恢复失败');
+      debugPrint(resumed ? '✅ 播放已恢复' : '❌ 播放恢复失败');
       return resumed;
     } catch (e, stackTrace) {
-      debugPrint('❌ 重建流式播放异常: $e');
+      debugPrint('❌ 加载并恢复播放异常: $e');
       debugPrint('📚 堆栈: $stackTrace');
       return false;
     }
@@ -1560,7 +1638,7 @@ class AppProvider extends ChangeNotifier {
     _playlist.clear();
     _currentIndex = 0;
     _shuffleIndices.clear(); // ✅ 清空随机索引
-    _stopPredownloading();
+    _stopPrecaching();
     notifyListeners();
   }
 
@@ -1699,30 +1777,26 @@ class AppProvider extends ChangeNotifier {
     debugPrint('🔄 播放列表重排: $oldIndex -> $newIndex');
   }
 
-  /// 清除下载缓存（包括所有临时文件）
+  /// 清除音频缓存（含当前/下一条曲目的预缓存文件与历史临时文件）
   Future<void> clearDownloadCache() async {
     debugPrint('🗑️ 开始清除下载缓存...');
-    _stopPredownloading();
-    
+    _stopPrecaching();
+
     int deletedCount = 0;
     int totalSize = 0;
-    
-    // 1. 清除已追踪的缓存文件
-    for (final localPath in _downloadCache.values) {
-      try {
-        final file = File(localPath);
-        if (await file.exists()) {
-          totalSize += await file.length();
-          await file.delete();
-          deletedCount++;
-          debugPrint('  📄 删除: ${file.path}');
-        }
-      } catch (e) {
-        debugPrint('⚠️ 删除缓存文件失败: $e');
-      }
+
+    // 1. 清除音频缓存目录（预缓存的整曲文件）
+    try {
+      final cacheCount = _cacheService.fileCount;
+      final cacheSize = await _cacheService.getTotalSize();
+      await _cacheService.clear();
+      deletedCount += cacheCount;
+      totalSize += cacheSize;
+      _cacheFileCount = 0;
+      debugPrint('  💾 已清除音频缓存: $cacheCount 个文件 (${_formatFileSize(cacheSize)})');
+    } catch (e) {
+      debugPrint('⚠️ 清除音频缓存失败: $e');
     }
-    
-    _downloadCache.clear();
     
     // 2. ✅ 关键修复：清除临时目录中的所有历史文件
     try {
@@ -1984,20 +2058,15 @@ class AppProvider extends ChangeNotifier {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
-  /// 获取缓存大小（包括所有临时文件）
+  /// 获取缓存大小（音频预缓存 + 历史临时文件）
   Future<int> getCacheSize() async {
     int totalSize = 0;
-    
-    // 1. 计算已追踪的缓存文件
-    for (final localPath in _downloadCache.values) {
-      try {
-        final file = File(localPath);
-        if (await file.exists()) {
-          totalSize += await file.length();
-        }
-      } catch (e) {
-        debugPrint('⚠️ 获取缓存大小失败: $e');
-      }
+
+    // 1. 音频预缓存目录
+    try {
+      totalSize += await _cacheService.getTotalSize();
+    } catch (e) {
+      debugPrint('⚠️ 统计音频缓存大小失败: $e');
     }
     
     // 2. ✅ 扫描临时目录中的所有历史文件
@@ -2101,7 +2170,7 @@ class AppProvider extends ChangeNotifier {
   }
 
   /// 获取缓存文件数量
-  int get cacheFileCount => _downloadCache.length;
+  int get cacheFileCount => _cacheFileCount;
 
   /// ✅ 公开方法：保存当前播放位置（供main.dart在进入后台时调用）
   Future<void> savePlaybackPositionBeforeBackground() async {
@@ -2356,20 +2425,10 @@ class AppProvider extends ChangeNotifier {
   }
 
   // 辅助方法
-  Future<File> _createTempFile(List<int> data, String fileName) async {
-    final dir = await getTemporaryDirectory();
-    // 使用 UUID 作为文件名避免中文/特殊字符问题，但保留扩展名
-    final extension = fileName.contains('.') ? fileName.split('.').last : 'mp3';
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final safeFileName = 'temp_$timestamp.$extension';
-    final file = File('${dir.path}/$safeFileName');
-    debugPrint('📁 创建临时文件: $safeFileName (原始: $fileName)');
-    await file.writeAsBytes(data);
-    return file;
-  }
 
   @override
   void dispose() {
+    _cacheService.cancelAll();
     _networkMonitor.dispose();
     _sshService.dispose();
     _audioPlayerService.dispose();

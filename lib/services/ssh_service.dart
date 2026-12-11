@@ -78,7 +78,7 @@ class SSHService {
     });
     
     final intervalType = interval == heartbeatIntervalNormal ? '正常' : '快速';
-    debugPrint('💓 SSH 心跳检测已启动（${intervalType}模式：${interval.inSeconds}秒，将持续重试直到成功）');
+    debugPrint('💓 SSH 心跳检测已启动（$intervalType模式：${interval.inSeconds}秒，将持续重试直到成功）');
   }
 
   /// 停止心跳检测
@@ -211,8 +211,8 @@ class SSHService {
       for (final item in items) {
         if (item.filename == '.' || item.filename == '..') continue;
 
-        final isDirectory = item.attr?.isDirectory ?? false;
-        final size = item.attr?.size;
+        final isDirectory = item.attr.isDirectory ?? false;
+        final size = item.attr.size;
         final filePath = path.endsWith('/') ? '$path${item.filename}' : '$path/${item.filename}';
 
         files.add(isDirectory
@@ -258,7 +258,7 @@ class SSHService {
 
     try {
       final attrs = await _sftp!.stat(path);
-      return attrs?.size;
+      return attrs.size;
     } catch (e) {
       debugPrint('❌ 获取文件大小失败: $e');
       return null;
@@ -278,6 +278,7 @@ class SSHService {
 
     SftpFile? file;
     SftpClient? sftp;
+    IOSink? sink;
 
     try {
       debugPrint('📡 开始流式下载: $remotePath');
@@ -291,7 +292,7 @@ class SSHService {
 
       // 打开本地文件
       final localFile = File(localPath);
-      final sink = localFile.openWrite(mode: FileMode.write);
+      sink = localFile.openWrite(mode: FileMode.write);
 
       // 分块读取（每块 64KB）
       const chunkSize = 64 * 1024;
@@ -327,7 +328,10 @@ class SSHService {
       debugPrint('✅ 流式下载完成: $localPath');
     } catch (e) {
       debugPrint('❌ 流式下载失败: $e');
-      // 确保资源被释放
+      // 确保资源被释放（含写入器，避免文件句柄泄漏）
+      try {
+        await sink?.close();
+      } catch (_) {}
       try {
         await file?.close();
         sftp?.close();

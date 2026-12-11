@@ -557,7 +557,7 @@ class SettingsScreen extends StatelessWidget {
                   return ListTile(
                     leading: const Icon(Icons.delete_sweep),
                     title: const Text('清除缓存'),
-                    subtitle: Text('当前缓存: $cacheSizeText'),
+                    subtitle: Text('预缓存当前/下一曲 · 当前缓存: $cacheSizeText'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () {
                       _showClearCacheDialog(context);
@@ -568,10 +568,10 @@ class SettingsScreen extends StatelessWidget {
             },
           ),
           const Divider(),
-          ListTile(
-            leading: const Icon(Icons.info),
-            title: const Text('关于'),
-            subtitle: const Text('SSH Player for Russ v1.2.4'),
+          const ListTile(
+            leading: Icon(Icons.info),
+            title: Text('关于'),
+            subtitle: Text('SSH Player for Russ v1.3.1'),
           ),
         ],
       ),
@@ -610,7 +610,7 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  '提示：包括所有临时文件和历史下载记录。',
+                  '提示：包括预缓存的当前曲目、下一条曲目及临时文件。',
                   style: TextStyle(fontSize: 12, color: Colors.grey),
                 ),
               ],

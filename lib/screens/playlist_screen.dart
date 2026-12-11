@@ -3,7 +3,6 @@ import 'package:flutter/services.dart';
 import 'dart:io';
 import 'package:provider/provider.dart';
 import '../providers/app_provider.dart';
-import '../widgets/bottom_player_bar.dart';
 import 'saved_playlists_screen.dart';
 
 class PlaylistScreen extends StatefulWidget {
@@ -24,45 +23,74 @@ class _PlaylistScreenState extends State<PlaylistScreen> with SingleTickerProvid
 
   /// ✅ 显示退出确认对话框
   void _showExitDialog(BuildContext context) {
+    final provider = context.read<AppProvider>();
+    bool clearCacheOnExit = false;
+
     showDialog(
       context: context,
       builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.exit_to_app, color: Colors.red),
-              SizedBox(width: 8),
-              Text('退出应用'),
-            ],
-          ),
-          content: const Text(
-            '确定要退出应用吗？\n\n将会停止当前播放并断开SSH连接。',
-            style: TextStyle(fontSize: 16),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('取消'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                Navigator.of(dialogContext).pop();
-                await _exitApp(context);
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                foregroundColor: Colors.white,
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.exit_to_app, color: Colors.red),
+                  SizedBox(width: 8),
+                  Text('退出应用'),
+                ],
               ),
-              child: const Text('退出'),
-            ),
-          ],
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '确定要退出应用吗？\n\n将会停止当前播放并断开SSH连接。',
+                    style: TextStyle(fontSize: 16),
+                  ),
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    value: clearCacheOnExit,
+                    onChanged: (value) {
+                      setDialogState(() => clearCacheOnExit = value ?? false);
+                    },
+                    title: const Text('同时清除缓存'),
+                    subtitle: Text(
+                      '当前缓存 ${provider.cacheFileCount} 个文件，清除后下次播放需重新下载',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    controlAffinity: ListTileControlAffinity.leading,
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    Navigator.of(ctx).pop();
+                    await _exitApp(context, clearCache: clearCacheOnExit);
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.red,
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text('退出'),
+                ),
+              ],
+            );
+          },
         );
       },
     );
   }
 
   /// ✅ 退出应用：先停止播放，再断开连接，最后退出
-  Future<void> _exitApp(BuildContext context) async {
+  /// [clearCache] 为 true 时额外清除预缓存文件
+  Future<void> _exitApp(BuildContext context, {bool clearCache = false}) async {
     final provider = context.read<AppProvider>();
     
     try {
@@ -93,6 +121,13 @@ class _PlaylistScreenState extends State<PlaylistScreen> with SingleTickerProvid
       debugPrint('⏹️ 第1步：停止音频播放');
       await provider.stopPlayback();
       await Future.delayed(const Duration(milliseconds: 300));
+
+      // ✅ 第1.5步：按用户选择清除音频缓存
+      if (clearCache) {
+        debugPrint('💾 第1.5步：清除音频缓存');
+        await provider.clearDownloadCache();
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
       
       // 第2步：断开SSH连接（如果已连接）
       if (provider.isSSHConnected) {
@@ -540,7 +575,7 @@ class _CurrentPlaylistTabState extends State<_CurrentPlaylistTab> {
                     final file = provider.playlist[index];
                     final isPlaying = index == provider.currentIndex;
 
-                    return Container(
+                    return SizedBox(
                       key: _getItemKey(index),
                       height: 72, // 固定高度,确保计算准确
                       child: ListTile(
