@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/app_provider.dart';
@@ -16,39 +18,37 @@ class _SSHConfigScreenState extends State<SSHConfigScreen> {
   final _uuid = const Uuid();
   final NetworkMonitorService _networkMonitor = NetworkMonitorService();
   bool _isNetworkConnected = true; // ✅ 跟踪网络状态
+  StreamSubscription<bool>? _networkSub;
 
   @override
   void initState() {
     super.initState();
     // ✅ 初始化时检查网络状态
     _checkNetworkStatus();
-    
-    // ✅ 监听网络状态变化
-    _networkMonitor.onNetworkChanged = (isConnected) {
-      if (mounted) {
-        setState(() {
-          _isNetworkConnected = isConnected;
-        });
-        
-        if (!isConnected) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('⚠️ 网络已断开，SSH连接可能失败'),
-              backgroundColor: Colors.orange,
-              duration: Duration(seconds: 3),
-            ),
-          );
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('✅ 网络已恢复'),
-              backgroundColor: Colors.green,
-              duration: Duration(seconds: 2),
-            ),
-          );
-        }
-      }
-    };
+
+    // ✅ 关键修复：改为订阅 broadcast stream。
+    // 旧实现直接赋值 NetworkMonitorService.onNetworkChanged（单例单槽位），
+    // 会把 AppProvider 注册的断网/续播回调覆盖掉且离开页面不恢复。
+    _networkSub = _networkMonitor.networkStatusStream.listen((isConnected) {
+      if (!mounted) return;
+      setState(() {
+        _isNetworkConnected = isConnected;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(isConnected ? '✅ 网络已恢复' : '⚠️ 网络已断开，SSH连接可能失败'),
+          backgroundColor: isConnected ? Colors.green : Colors.orange,
+          duration: Duration(seconds: isConnected ? 2 : 3),
+        ),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _networkSub?.cancel();
+    super.dispose();
   }
   
   /// ✅ 检查当前网络状态

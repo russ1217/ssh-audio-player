@@ -3,7 +3,6 @@ include: package:flutter_lints/flutter.yaml
 linter:
   rules:
     prefer_const_constructors: true
-    prefer_const_literals_to_move_in_literals: true
     prefer_const_declarations: true
     avoid_print: false
     prefer_typing_uninitialized_variables: false

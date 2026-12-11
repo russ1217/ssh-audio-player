@@ -62,13 +62,18 @@ void _initializeMediaControlListener() {
   MediaSessionService.initializeMediaControlListener();
   
   // 设置回调函数，处理媒体控制命令
-  MediaSessionService.onMediaControl = (action, {bool isSystemForced = false}) {
-    debugPrint('🎮 处理媒体控制命令: $action (isSystemForced=$isSystemForced)');
+  MediaSessionService.onMediaControl = (action, {bool isSystemForced = false, bool allowAutoResume = true, int positionMs = 0}) {
+    debugPrint('🎮 处理媒体控制命令: $action (isSystemForced=$isSystemForced, allowAutoResume=$allowAutoResume, position=$positionMs)');
     debugPrint('🔍 全局AppProvider: ${_globalAppProvider != null ? "有效" : "null"}');
     
     // ✅ Flutter 层防抖检查
+    // 音频焦点恢复（focus_gained）不属于用户按键，不能参与防抖，
+    // 也不能占用防抖时间戳，否则会拦截紧接着的系统/用户播放命令。
+    // ✅ seek 与焦点恢复一样不属于按键命令：车机拖动进度条后往往紧跟
+    // play/pause，若让 seek 占用防抖时间戳会把后续命令误拦截
+    final skipDebounce = action == 'focus_gained' || action == 'seek';
     final now = DateTime.now();
-    if (_lastMediaControlTime != null) {
+    if (!skipDebounce && _lastMediaControlTime != null) {
       final timeSinceLastControl = now.difference(_lastMediaControlTime!).inMilliseconds;
       if (timeSinceLastControl < _mediaControlDebounceMs) {
         debugPrint('⏱️ [Flutter] 媒体控制防抖: 距离上次触发仅 ${timeSinceLastControl}ms (阈值: ${_mediaControlDebounceMs}ms) - 拦截 $action 命令');
@@ -76,13 +81,20 @@ void _initializeMediaControlListener() {
       }
       debugPrint('✅ [Flutter] 媒体控制防抖检查通过: 距离上次触发 ${timeSinceLastControl}ms (阈值: ${_mediaControlDebounceMs}ms)');
     }
-    _lastMediaControlTime = now;
+    if (!skipDebounce) {
+      _lastMediaControlTime = now;
+    }
     
     if (_globalAppProvider != null) {
       try {
         debugPrint('✅ 使用全局AppProvider实例');
         
         switch (action) {
+          case 'focus_gained':
+            // ✅ 原生层音频焦点恢复（例如电话结束）→ 自动续播
+            debugPrint('🎯 执行音频焦点恢复通知');
+            _globalAppProvider!.handleSystemFocusGained();
+            break;
           case 'play':
             // ✅ 关键修复：play 是明确指令，直接按"实际播放状态"判断，不依赖界面状态
             debugPrint('▶️ 执行播放命令');
@@ -100,8 +112,8 @@ void _initializeMediaControlListener() {
           case 'pause':
             // ✅ 关键修复：区分用户主动暂停和系统强制暂停
             if (isSystemForced) {
-              debugPrint('⏸️ 执行系统强制暂停命令');
-              _globalAppProvider!.pauseBySystem();
+              debugPrint('⏸️ 执行系统强制暂停命令 (allowAutoResume=$allowAutoResume)');
+              _globalAppProvider!.pauseBySystem(allowAutoResume: allowAutoResume);
             } else {
               debugPrint('⏸️ 执行用户主动暂停命令');
               _globalAppProvider!.pauseFromControl();
@@ -123,6 +135,11 @@ void _initializeMediaControlListener() {
           case 'previous':
             debugPrint('⏮️ 执行上一曲命令');
             _globalAppProvider!.playPreviousInPlaylist();
+            break;
+          case 'seek':
+            // ✅ 蓝牙/车机拖动进度条
+            debugPrint('⏩ 执行拖动命令: ${positionMs}ms');
+            _globalAppProvider!.seekFromControl(positionMs);
             break;
           default:
             debugPrint('⚠️ 未知的控制命令: $action');
@@ -154,26 +171,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    
-    // ✅ 暂时不在initState中启动服务，改为在首次播放时启动
+
+    // ✅ 关键修复：必须注册生命周期观察者，否则 didChangeAppLifecycleState
+    // 永远不会被调用（进后台保存断点、回前台校验/重连 SSH、detached 停服都依赖它）
+    WidgetsBinding.instance.addObserver(this);
+
+    // ✅ 初始化通知服务并请求通知权限（Android 13+ 必需）
+    _initApp();
+
+    // ✅ 不在 initState 中启动前台服务，改为在首次播放时启动
     debugPrint('✅ 应用已初始化，服务将在首次播放时启动');
-  }
-  
-  /// ✅ 初始化前台服务（确保MediaSession和通知正常工作）
-  Future<void> _initializeForegroundService() async {
-    try {
-      if (!_isForegroundServiceRunning) {
-        // ✅ 关键修复：延迟500ms，确保MethodChannel handler已注册
-        await Future.delayed(const Duration(milliseconds: 500));
-        await BackgroundService.start();
-        _isForegroundServiceRunning = true;
-        debugPrint('✅ 前台服务已启动，MediaSession已初始化');
-      }
-    } catch (e) {
-      debugPrint('❌ 启动前台服务失败: $e');
-      // ✅ 即使启动失败，也标记为已运行，避免重复尝试
-      _isForegroundServiceRunning = true;
-    }
   }
 
   @override

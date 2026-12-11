@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
@@ -74,7 +73,7 @@ class NotificationService {
         iOS: iosDetails,
       );
 
-      final title = 'SSH Player for Russ';
+      const title = 'SSH Player for Russ';
       final body = currentFile != null ? '正在播放: $currentFile' : '应用正在后台运行';
 
       await _notifications.show(

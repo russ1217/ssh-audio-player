@@ -117,35 +117,17 @@ class FileBrowserScreen extends StatefulWidget {
   State<FileBrowserScreen> createState() => _FileBrowserScreenState();
 }
 
-class _FileBrowserScreenState extends State<FileBrowserScreen> with WidgetsBindingObserver, RouteAware {
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    
-    final provider = context.read<AppProvider>();
-    
-    // ✅ 关键修复：如果是首次显示且文件列表为空，主动初始化
-    if (provider.currentFiles.isEmpty && !provider.isLoading) {
-      debugPrint('📂 文件列表为空，检查是否需要初始化');
-      
-      if (provider.isLocalMode) {
-        // 本地模式但文件列表为空 → 加载默认目录
-        debugPrint('🔄 本地模式但未加载目录，主动加载: ${provider.currentPath}');
-        provider.navigateTo(provider.currentPath);
-      } else if (!provider.isSSHConnected) {
-        // SSH模式但未连接 → 提示用户或切换到本地模式
-        debugPrint('⚠️ SSH未连接，建议切换到本地模式');
-      }
-    }
-    
-    // ✅ 检查并重置异常的loading状态
-    _checkAndResetLoading();
-  }
+class _FileBrowserScreenState extends State<FileBrowserScreen>
+    with WidgetsBindingObserver, RouteAware {
+  /// 目录加载开始时间（用于超时兜底，避免无限 loading）
+  DateTime? _loadingSince;
+  bool _resetCheckScheduled = false;
+  bool _initialLoadRequested = false;
 
   @override
   void initState() {
     super.initState();
-    // ✅ 监听应用生命周期，当页面可见时检查并重置异常的loading状态
+    // ✅ 监听应用生命周期，当应用回到前台时检查 loading 是否卡住
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -156,87 +138,83 @@ class _FileBrowserScreenState extends State<FileBrowserScreen> with WidgetsBindi
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+
+    final provider = context.read<AppProvider>();
+
+    // ✅ 首次显示且文件列表为空时，主动加载一次默认目录。
+    // 注意：不能在 build 阶段直接调用（会触发 notifyListeners），改为帧后执行。
+    if (!_initialLoadRequested &&
+        provider.currentFiles.isEmpty &&
+        !provider.isLoading &&
+        provider.isLocalMode) {
+      _initialLoadRequested = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final p = context.read<AppProvider>();
+        debugPrint('🔄 本地模式未加载目录，主动加载: ${p.currentPath}');
+        p.navigateTo(p.currentPath);
+      });
+    } else if (!provider.isLocalMode && !provider.isSSHConnected) {
+      debugPrint('⚠️ SSH未连接，建议切换到本地模式');
+    }
+
+    _checkAndResetLoading();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // ✅ 当应用恢复前台时，重置可能卡住的loading状态
+    // ✅ 当应用恢复前台时，检查 loading 是否卡住
     if (state == AppLifecycleState.resumed) {
       debugPrint('🔄 应用恢复到前台，检查loading状态');
       _checkAndResetLoading();
     }
   }
 
-  /// ✅ 强制检查并修复loading状态（每次build都调用）
-  void _forceCheckAndFixLoading() {
-    final provider = context.read<AppProvider>();
-    
-    // 如果isLoading为true，无论文件列表是否为空，都强制重置
-    if (provider.isLoading) {
-      debugPrint('🔧 [强制] 检测到isLoading=true，立即重置');
-      provider.resetLoadingState();
-      
-      // 重置后，如果文件列表仍为空，主动触发加载
-      if (provider.currentFiles.isEmpty) {
-        Future.delayed(const Duration(milliseconds: 100), () {
-          if (mounted) {
-            debugPrint('🔄 [强制] 文件列表为空，主动加载目录: ${provider.currentPath}');
-            
-            if (provider.isLocalMode) {
-              // 本地模式：加载默认目录
-              provider.navigateTo(provider.currentPath);
-            } else if (provider.isSSHConnected) {
-              // SSH模式：加载当前路径
-              provider.navigateTo(provider.currentPath);
-            } else {
-              // SSH未连接：建议切换到本地模式
-              debugPrint('⚠️ SSH未连接，请切换到本地模式或连接SSH');
-            }
-          }
-        });
-      }
-    }
-  }
-
-  /// ✅ 检查并重置异常的loading状态
+  /// ✅ 仅在 loading 明显超时（20s）时才强制重置并重载。
+  ///
+  /// 旧实现每次 build 都无条件 reset，等于把正常的目录加载反复打断，
+  /// 还会绕过防重复保护造成重复加载与 loading 圈闪烁。
   void _checkAndResetLoading() {
     final provider = context.read<AppProvider>();
-    
-    // 情况1：isLoading为true但文件列表已加载完成 → 立即重置
-    if (provider.isLoading && provider.currentFiles.isNotEmpty) {
-      debugPrint('⚠️ 检测到异常的loading状态（文件已加载），强制重置');
-      provider.resetLoadingState();
+    if (!provider.isLoading) {
+      _loadingSince = null;
       return;
     }
-    
-    // 情况2：isLoading为true且文件列表为空 → 可能是从未加载过目录
-    // 这种情况下，应该主动触发一次目录加载，而不是无限等待
-    if (provider.isLoading && provider.currentFiles.isEmpty) {
-      debugPrint('⚠️ loading状态持续且文件列表为空，可能是未初始化目录');
-      
-      // 延迟检查，避免误判刚启动的加载
-      Future.delayed(const Duration(milliseconds: 800), () {
-        if (mounted && provider.isLoading) {
-          debugPrint('⚠️ 超时后仍为loading状态，强制重置并重新加载目录');
-          provider.resetLoadingState();
-          
-          // ✅ 关键：主动触发目录加载
-          if (provider.isLocalMode || provider.isSSHConnected) {
-            debugPrint('🔄 主动重新加载当前目录: ${provider.currentPath}');
-            provider.navigateTo(provider.currentPath);
-          }
-        }
+
+    _loadingSince ??= DateTime.now();
+    final elapsed = DateTime.now().difference(_loadingSince!);
+    const timeout = Duration(seconds: 20);
+
+    if (elapsed >= timeout) {
+      debugPrint('⚠️ 目录加载超过 ${elapsed.inSeconds}s，强制重置并重载');
+      _loadingSince = null;
+      provider.resetLoadingState();
+
+      if (provider.isLocalMode || provider.isSSHConnected) {
+        final path = provider.currentPath;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final p = context.read<AppProvider>();
+          p.navigateTo(path);
+        });
+      }
+      return;
+    }
+
+    // 超时前继续观察（避免 loading 卡死却无人检查）
+    if (!_resetCheckScheduled) {
+      _resetCheckScheduled = true;
+      Future.delayed(const Duration(seconds: 5), () {
+        _resetCheckScheduled = false;
+        if (mounted) _checkAndResetLoading();
       });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    // ✅ 关键修复：每次build时都检查loading状态（比didChangeDependencies更可靠）
-    // 使用SchedulerBinding确保在帧绘制前执行
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _forceCheckAndFixLoading();
-      }
-    });
-    
     return Scaffold(
       appBar: AppBar(
         title: Consumer<AppProvider>(
@@ -571,7 +549,7 @@ class SettingsScreen extends StatelessWidget {
           const ListTile(
             leading: Icon(Icons.info),
             title: Text('关于'),
-            subtitle: Text('SSH Player for Russ v1.3.1'),
+            subtitle: Text('SSH Player for Russ v1.3.3'),
           ),
         ],
       ),
@@ -761,7 +739,7 @@ class TimerPickerSheet extends StatelessWidget {
     final controller = TextEditingController();
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('播放 N 个文件后关闭'),
         content: TextField(
           controller: controller,
@@ -773,7 +751,7 @@ class TimerPickerSheet extends StatelessWidget {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('取消'),
           ),
           ElevatedButton(
@@ -781,8 +759,9 @@ class TimerPickerSheet extends StatelessWidget {
               final count = int.tryParse(controller.text);
               if (count != null && count > 0) {
                 context.read<AppProvider>().setFileCountTimer(count);
-                Navigator.pop(context);
-                Navigator.pop(context);
+                // ✅ 只关闭对话框一次。旧实现连 pop 两次，会把设置页甚至首页一起关掉。
+                Navigator.pop(dialogContext);
+                // ✅ 用外层 context 弹提示，避免 pop 后使用已卸载的对话框 context
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('将在播放 $count 个文件后关闭')),
                 );

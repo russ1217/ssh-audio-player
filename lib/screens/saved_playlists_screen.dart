@@ -272,6 +272,9 @@ class _SavedPlaylistsScreenState extends State<SavedPlaylistsScreen> {
         title: Text(playlist.name),
         content: SizedBox(
           width: double.maxFinite,
+          // ✅ 明确固定高度：AlertDialog content 高度无界，
+          // 旧实现把 Expanded 放进 mainAxisSize.min 的 Column 里会布局异常
+          height: MediaQuery.of(ctx).size.height * 0.5,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -288,6 +291,7 @@ class _SavedPlaylistsScreenState extends State<SavedPlaylistsScreen> {
               const SizedBox(height: 8),
               Expanded(
                 child: ListView.builder(
+                  // ✅ 外层高度已固定，不需要 shrinkWrap（保留也可减少一次布局）
                   shrinkWrap: true,
                   itemCount: playlist.items.length,
                   itemBuilder: (ctx, index) {

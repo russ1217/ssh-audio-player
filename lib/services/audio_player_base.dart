@@ -19,6 +19,18 @@ abstract class AudioPlayerServiceBase {
   /// 用于恢复播放前判断播放器/数据源是否仍然可用
   PlayerState get state;
 
+  /// ✅ 系统音频打断（来电、其他应用抢占焦点等）开始时的回调
+  ///
+  /// 由 AppProvider 注册，用于记录“本次暂停来自系统打断”。
+  /// 只有确实被打断过，才允许在打断结束后自动续播。
+  void Function()? onInterruptionBegan;
+
+  /// ✅ 系统音频打断（来电、其他应用释放焦点等）结束时的回调
+  ///
+  /// 由 AppProvider 注册，用于实现“打断结束后自动续播”。
+  /// 拔出耳机（becomingNoisy）等用户意图场景不会触发。
+  void Function()? onInterruptionEnded;
+
   /// 确保播放器已初始化（解决异步初始化竞态条件）
   Future<void> ensureInitialized();
 

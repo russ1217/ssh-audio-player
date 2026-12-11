@@ -15,6 +15,10 @@ class FullscreenPlayerScreen extends StatefulWidget {
 }
 
 class _FullscreenPlayerScreenState extends State<FullscreenPlayerScreen> with WidgetsBindingObserver {
+  /// ✅ 拖动进度条时的临时值：拖动过程不 seek，松手才 seek，
+  /// 否则每帧 seek 会造成流式数据量暴涨、画面/声音卡顿
+  double? _dragValue;
+
   @override
   void initState() {
     super.initState();
@@ -157,14 +161,23 @@ class _FullscreenPlayerScreenState extends State<FullscreenPlayerScreen> with Wi
                                       thumbColor: Colors.blueAccent,
                                     ),
                                     child: Slider(
-                                      value: totalDuration.inMilliseconds > 0
-                                          ? currentPosition.inMilliseconds.toDouble()
-                                          : 0,
+                                      value: (_dragValue ??
+                                              (totalDuration.inMilliseconds > 0
+                                                  ? currentPosition.inMilliseconds.toDouble()
+                                                  : 0))
+                                          .clamp(0, totalDuration.inMilliseconds.toDouble() > 0
+                                              ? totalDuration.inMilliseconds.toDouble()
+                                              : 1),
                                       max: totalDuration.inMilliseconds.toDouble() > 0
                                           ? totalDuration.inMilliseconds.toDouble()
                                           : 1,
                                       onChanged: (value) {
+                                        // ✅ 只更新本地值，不触发 seek
+                                        setState(() => _dragValue = value);
+                                      },
+                                      onChangeEnd: (value) {
                                         provider.seekTo(Duration(milliseconds: value.toInt()));
+                                        setState(() => _dragValue = null);
                                       },
                                     ),
                                   ),

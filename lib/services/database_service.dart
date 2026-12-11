@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 import '../models/playlist.dart';
 import '../models/ssh_config.dart';
 
@@ -76,7 +77,8 @@ class DatabaseService {
   Future<Playlist> createPlaylist(String name) async {
     final playlists = await getPlaylists();
     final playlist = Playlist(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      // ✅ 用 UUID 避免同一毫秒内连续创建时生成重复 ID
+      id: const Uuid().v4(),
       name: name,
       createdAt: DateTime.now(),
       items: [],
@@ -180,11 +182,16 @@ class DatabaseService {
     }
   }
 
-  Future<void> removePlaylistItem(String playlistId, String itemId) async {
+  /// 从播放列表中移除指定文件
+  ///
+  /// ✅ 旧实现把 [itemId] 当作 sshConfigId 过滤，会把同一服务器的所有曲目一起删掉。
+  /// 现改为按文件路径精确删除。
+  Future<void> removePlaylistItem(String playlistId, String filePath) async {
     final playlists = await getPlaylists();
     final index = playlists.indexWhere((p) => p.id == playlistId);
     if (index >= 0) {
-      final updatedItems = playlists[index].items.where((i) => i.sshConfigId != itemId).toList();
+      final updatedItems =
+          playlists[index].items.where((i) => i.filePath != filePath).toList();
       playlists[index] = playlists[index].copyWith(items: updatedItems);
       await _savePlaylists(playlists);
     }

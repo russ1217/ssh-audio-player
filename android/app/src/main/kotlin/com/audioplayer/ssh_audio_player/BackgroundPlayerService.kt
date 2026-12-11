@@ -24,11 +24,7 @@ import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.MethodChannel
-// ✅ 新增：音频焦点相关导入
-import android.media.AudioManager
-import android.media.AudioFocusRequest
-import android.media.AudioAttributes
-// ✅ 新增：MediaStyle通知样式支持
+// ✅ MediaStyle通知样式支持
 import androidx.media.app.NotificationCompat as MediaNotificationCompat
 
 class BackgroundPlayerService : Service() {
@@ -66,10 +62,8 @@ class BackgroundPlayerService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var sshCheckRunnable: Runnable? = null
     
-    // ✅ 音频焦点管理
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus: Boolean = false
+    // ✅ 音频焦点：统一由 Dart 层 audio_session 管理。
+    // 原生层不再持有 AudioManager 焦点，避免同一应用内两个客户端互相打断。
     
     // ✅ 媒体控制防抖：记录上次处理时间，避免车机按键重复触发
     private var lastMediaControlTime: Long = 0
@@ -84,9 +78,7 @@ class BackgroundPlayerService : Service() {
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Player::WakeLock")
         wakeLock.setReferenceCounted(false)
         
-        // ✅ 初始化音频管理器
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        
+        // ✅ 初始化音频管理器（已移除：音频焦点交由 Dart audio_session 统一管理）
         // Register network callback to keep network active
         registerNetworkCallback()
         
@@ -121,6 +113,9 @@ class BackgroundPlayerService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         Log.d(TAG, "🛑 应用被用户从最近任务中移除，停止服务和播放")
+        // ✅ 关键修复：先通知 Flutter 层真正停止播放，再停服务。
+        // 旧实现只 stopSelf()，通知消失后音频可能还在后台继续响。
+        handleMediaControl("stop")
         stopSelf()
     }
 
@@ -130,9 +125,6 @@ class BackgroundPlayerService : Service() {
         
         // ✅ 停止SSH监控定时器
         stopSshMonitoring()
-        
-        // ✅ 关键修复：释放音频焦点
-        abandonAudioFocus()
         
         // ✅ 确保释放 Wake Lock
         if (wakeLock.isHeld) {
@@ -194,13 +186,7 @@ class BackgroundPlayerService : Service() {
                         super.onPlay()
                         Log.d(TAG, "▶️ MediaSession: 收到播放命令")
                         
-                        // ✅ 关键修复：移除音频焦点检查，改为在handleMediaControl中请求音频焦点
-                        // 之前的逻辑会导致暂停后无法恢复播放的问题：
-                        // 1. 用户暂停 → abandonAudioFocus() → hasAudioFocus = false
-                        // 2. 用户再按播放键 → onPlay()被调用 → 但hasAudioFocus=false → 直接return
-                        // 3. 结果：永远无法恢复播放
-                        // 
-                        // 正确做法：在handleMediaControl中统一处理音频焦点请求
+                        // ✅ 音频焦点由 Dart audio_session 统一处理，这里只负责转发命令
                         
                         // ✅ 防抖检查：避免车机按键快速连续触发
                         if (shouldDebounceMediaControl()) {
@@ -264,6 +250,14 @@ class BackgroundPlayerService : Service() {
                         
                         handleMediaControl("previous")
                     }
+                    
+                    override fun onSeekTo(pos: Long) {
+                        super.onSeekTo(pos)
+                        Log.d(TAG, "⏩ MediaSession: 收到拖动命令 position=${pos}ms")
+                        // ✅ 蓝牙/车机拖动进度条：必须转发给 Flutter 才能真正 seek，
+                        // 否则车机 UI 与真实播放进度会不一致
+                        handleMediaControl("seek", positionMs = pos)
+                    }
                 })
                 
                 // 激活会话
@@ -277,150 +271,47 @@ class BackgroundPlayerService : Service() {
         }
     }
     
-    /**
-     * ✅ 请求音频焦点
-     */
-    private fun requestAudioFocus(): Boolean {
-        return try {
-            if (hasAudioFocus) {
-                Log.d(TAG, "✅ 已经拥有音频焦点")
-                return true
-            }
-            
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                // Android 8.0+ 使用 AudioFocusRequest
-                val audioAttributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                
-                audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(audioAttributes)
-                    // ✅ 降低音量场景（导航播报等）选择暂停而不是压低音量
-                    .setWillPauseWhenDucked(true)
-                    .setOnAudioFocusChangeListener { focusChange ->
-                        handleAudioFocusChange(focusChange)
-                    }
-                    .build()
-                
-                val result = audioManager?.requestAudioFocus(audioFocusRequest!!)
-                hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-                Log.d(TAG, "🎯 请求音频焦点结果: ${if (hasAudioFocus) "成功" else "失败"}")
-            } else {
-                // Android 8.0 以下使用旧API
-                @Suppress("DEPRECATION")
-                val result = audioManager?.requestAudioFocus(
-                    { focusChange -> handleAudioFocusChange(focusChange) },
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN
-                )
-                hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-                Log.d(TAG, "🎯 请求音频焦点结果(旧API): ${if (hasAudioFocus) "成功" else "失败"}")
-            }
-            
-            hasAudioFocus
-        } catch (e: Exception) {
-            Log.e(TAG, "❌ 请求音频焦点失败: ${e.message}")
-            false
-        }
-    }
-    
-    /**
-     * ✅ 放弃音频焦点
-     */
-    private fun abandonAudioFocus() {
-        try {
-            if (!hasAudioFocus) {
-                Log.d(TAG, "ℹ️ 没有音频焦点可放弃")
-                return
-            }
-            
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let {
-                    audioManager?.abandonAudioFocusRequest(it)
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager?.abandonAudioFocus(null)
-            }
-            
-            hasAudioFocus = false
-            Log.d(TAG, "🔇 已放弃音频焦点")
-        } catch (e: Exception) {
-            Log.e(TAG, "❌ 放弃音频焦点失败: ${e.message}")
-        }
-    }
-    
-    /**
-     * ✅ 处理音频焦点变化
-     */
-    private fun handleAudioFocusChange(focusChange: Int) {
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                // ✅ 重新获得音频焦点（例如电话结束）
-                Log.d(TAG, "🎯 重新获得音频焦点")
-                hasAudioFocus = true
-                // 注意：这里不自动恢复播放，需要用户手动操作
-            }
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                // ✅ 永久失去音频焦点（例如其他应用开始播放音乐）
-                Log.d(TAG, "🎯 永久失去音频焦点，发送暂停命令（系统强制）")
-                hasAudioFocus = false
-                handleMediaControl("pause", isSystemForced = true)
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                // ✅ 暂时失去音频焦点（例如来电）
-                // ✅ 关键修复：这里绝对不能放弃音频焦点！
-                // 一旦放弃，来电结束后系统不会再把焦点还给我们，
-                // 用户按播放键时重新申请焦点可能失败，导致永远无法恢复播放。
-                Log.d(TAG, "🎯 暂时失去音频焦点，发送暂停命令（系统强制，保留焦点请求）")
-                handleMediaControl("pause", isSystemForced = true)
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                // ✅ 暂时失去音频焦点但可以降低音量（例如导航提示）
-                Log.d(TAG, "🎯 暂时失去音频焦点(可降低音量)，发送暂停命令（系统强制，保留焦点请求）")
-                // 选择暂停以确保不打扰用户
-                handleMediaControl("pause", isSystemForced = true)
-            }
-        }
-    }
+    // ✅ 音频焦点相关方法已移除：
+    // 原生层曾自行 requestAudioFocus(AUDIOFOCUS_GAIN)，与 Dart audio_session
+    // 形成两个焦点持有者，后申请者会让前一个收到 AUDIOFOCUS_LOSS，
+    // 表现为播放中突然暂停、来电后无法自动续播。
+    // 现在统一由 audio_session 在 Dart 层处理中断与恢复。
+
 
     /**
      * ✅ 处理媒体控制命令（通过 MethodChannel 转发到 Flutter 层）
      * @param action 控制动作（play/pause/stop等）
      * @param isSystemForced 是否是系统强制操作（如音频焦点丢失），默认为false（用户主动操作）
+     * @param allowAutoResume 本次系统强制暂停后，是否允许焦点/打断结束后自动续播
+     * @param positionMs 拖动/seek 目标位置（毫秒），仅对 seek 命令生效
      */
-    private fun handleMediaControl(action: String, isSystemForced: Boolean = false) {
+    private fun handleMediaControl(action: String, isSystemForced: Boolean = false, allowAutoResume: Boolean = true, positionMs: Long = 0L) {
         try {
             Log.d(TAG, "📡 准备发送媒体控制命令到Flutter: $action (isSystemForced=$isSystemForced)")
             
-            // ✅ 关键修复：在播放前请求音频焦点
-            if (action == "play") {
-                if (!requestAudioFocus()) {
-                    // ✅ 关键修复：即使申请焦点失败也要把播放命令转发给 Flutter 层，
-                    // 由 just_audio / audio_session 再次尝试激活音频会话。
-                    // 旧实现在这里直接 return，导致用户按播放键"没有任何反应"。
-                    Log.w(TAG, "⚠️ 音频焦点申请失败，仍转发播放命令（由 Flutter 层重新激活音频会话）")
-                }
-            } else if (action == "pause" || action == "stop") {
-                // ✅ 关键修复：系统强制暂停（来电/焦点丢失）时不要放弃焦点，
-                // 否则来电结束后拿不回焦点，用户按播放键也无法恢复播放。
-                if (isSystemForced) {
-                    Log.d(TAG, "ℹ️ 系统强制暂停，保留音频焦点以便来电结束后恢复")
-                } else {
-                    abandonAudioFocus()
-                }
+            // ✅ 关键修复：不在原生层申请/放弃音频焦点。
+            // 焦点统一由 Dart 层 audio_session 管理，避免同一应用内两个
+            // AudioManager 客户端互相触发 AUDIOFOCUS_LOSS 把自己打断。
+            // 媒体按键仍经 MediaSession → 广播 → Flutter 正常转发。
+            if (action == "focus_gained") {
+                Log.d(TAG, "ℹ️ 收到焦点恢复信号，转发给 Flutter 层处理自动续播")
             }
             
             // ✅ 更新防抖时间戳
-            val oldTime = lastMediaControlTime
-            lastMediaControlTime = System.currentTimeMillis()
-            Log.d(TAG, "🕒 更新防抖时间戳: $oldTime -> $lastMediaControlTime")
+            // focus_gained / seek 不是按键类命令，不能占用防抖时间戳，
+            // 否则会拦截紧接着的系统/用户播放命令。
+            if (action != "focus_gained" && action != "seek") {
+                val oldTime = lastMediaControlTime
+                lastMediaControlTime = System.currentTimeMillis()
+                Log.d(TAG, "🕒 更新防抖时间戳: $oldTime -> $lastMediaControlTime")
+            }
             
             // ✅ 通过广播发送媒体控制命令
             val intent = Intent("com.audioplayer.ssh_audio_player.MEDIA_CONTROL").apply {
                 putExtra("action", action)
                 putExtra("isSystemForced", isSystemForced) // ✅ 传递系统强制标志
+                putExtra("allowAutoResume", allowAutoResume) // ✅ 传递“是否允许自动续播”标志
+                putExtra("position", positionMs) // ✅ 拖动目标位置（毫秒）
                 setPackage(packageName)
             }
             sendBroadcast(intent)
@@ -599,11 +490,14 @@ class BackgroundPlayerService : Service() {
                 
                 session.setPlaybackState(playbackState)
                 
-                // ✅ 更新内部播放状态标记
+                val stateChanged = isCurrentlyPlaying != (state == PlaybackStateCompat.STATE_PLAYING)
                 isCurrentlyPlaying = (state == PlaybackStateCompat.STATE_PLAYING)
                 
-                // ✅ 更新通知以反映新的播放状态
-                updateNotification(currentTitle, isCurrentlyPlaying)
+                // ✅ 只在播放/暂停切换时重建通知；位置更新每秒一次，
+                // 每次都重建通知会让通知栏/车机画面持续闪动
+                if (stateChanged) {
+                    updateNotification(currentTitle, isCurrentlyPlaying)
+                }
                 
                 println("📻 MediaSessionCompat 播放状态已更新: state=$state, position=$position")
             }

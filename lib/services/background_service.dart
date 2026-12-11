@@ -27,8 +27,14 @@ class BackgroundService {
 class MediaSessionService {
   static const MethodChannel _channel = MethodChannel('com.example.player/media_session');
   
-  // ✅ 媒体控制回调（新增isSystemForced参数）
-  static Function(String action, {bool isSystemForced})? onMediaControl;
+  // ✅ 媒体控制回调（isSystemForced：是否系统强制；allowAutoResume：是否允许打断结束后自动续播；
+  // positionMs：拖动目标位置，仅 seek 命令使用）
+  static void Function(
+    String action, {
+    bool isSystemForced,
+    bool allowAutoResume,
+    int positionMs,
+  })? onMediaControl;
 
   /// 播放状态常量（对应 Android PlaybackState）
   static const int STATE_NONE = 0;
@@ -48,10 +54,18 @@ class MediaSessionService {
       if (call.method == 'onMediaControl') {
         final action = call.arguments['action'] as String?;
         final isSystemForced = call.arguments['isSystemForced'] as bool? ?? false;
-        debugPrint('📱 Flutter 收到媒体控制命令: $action (isSystemForced=$isSystemForced)');
+        final allowAutoResume = call.arguments['allowAutoResume'] as bool? ?? true;
+        final positionMs = (call.arguments['position'] as num?)?.toInt() ?? 0;
+        debugPrint('📱 Flutter 收到媒体控制命令: $action '
+            '(isSystemForced=$isSystemForced, allowAutoResume=$allowAutoResume, position=$positionMs)');
         
         if (action != null && onMediaControl != null) {
-          onMediaControl!(action, isSystemForced: isSystemForced);
+          onMediaControl!(
+            action,
+            isSystemForced: isSystemForced,
+            allowAutoResume: allowAutoResume,
+            positionMs: positionMs,
+          );
         }
       }
     });

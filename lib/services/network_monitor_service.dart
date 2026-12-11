@@ -28,6 +28,11 @@ class NetworkMonitorService {
 
   /// 初始化网络监控
   void initialize() {
+    // ✅ 单例防重复初始化：重复调用会累积多个 onConnectivityChanged 订阅
+    if (_subscription != null) {
+      debugPrint('ℹ️ 网络状态监控已在运行，忽略重复初始化');
+      return;
+    }
     debugPrint('🌐 初始化网络状态监控...');
     
     // 检查初始网络状态
@@ -49,7 +54,9 @@ class NetworkMonitorService {
       
       if (_isConnected != hasConnection) {
         _isConnected = hasConnection;
-        _networkStatusController.add(_isConnected);
+        if (!_networkStatusController.isClosed) {
+          _networkStatusController.add(_isConnected);
+        }
         onNetworkChanged?.call(_isConnected);
         
         debugPrint(hasConnection ? '✅ 初始网络状态：已连接' : '❌ 初始网络状态：未连接');
@@ -81,7 +88,9 @@ class NetworkMonitorService {
     
     if (_isConnected != hasConnection) {
       _isConnected = hasConnection;
-      _networkStatusController.add(_isConnected);
+      if (!_networkStatusController.isClosed) {
+        _networkStatusController.add(_isConnected);
+      }
       onNetworkChanged?.call(_isConnected);
       
       if (hasConnection) {
@@ -123,10 +132,12 @@ class NetworkMonitorService {
     return await checkConnectivity();
   }
 
-  /// 释放资源
+  /// 释放资源（仅停止监听，保留单例与 broadcast 控制器）
   void dispose() {
     _subscription?.cancel();
-    _networkStatusController.close();
+    _subscription = null;
+    // ✅ 不再 close controller：单例被 dispose 后若再次 initialize，
+    // 旧实现会向已关闭的 StreamController 写入而抛 StateError。
     debugPrint('🛑 网络状态监控已停止');
   }
 }

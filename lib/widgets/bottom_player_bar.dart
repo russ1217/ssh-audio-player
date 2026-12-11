@@ -42,7 +42,14 @@ class BottomPlayerBar extends StatelessWidget {
                       overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
                     ),
                     child: Slider(
-                      value: provider.position.inMilliseconds.toDouble(),
+                      // ✅ duration 未知（0）时 max 兜底为 1，value 必须同步夹在区间内，
+                      // 否则 position 先推进会触发 "value > max" 断言崩溃
+                      value: provider.position.inMilliseconds.toDouble().clamp(
+                            0,
+                            provider.duration.inMilliseconds > 0
+                                ? provider.duration.inMilliseconds.toDouble()
+                                : 1,
+                          ),
                       max: provider.duration.inMilliseconds.toDouble() > 0
                           ? provider.duration.inMilliseconds.toDouble()
                           : 1,
@@ -292,7 +299,7 @@ class BottomPlayerBar extends StatelessWidget {
     final seconds = duration.inSeconds.remainder(60);
     
     if (hours > 0) {
-      return '${hours}:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+      return '$hours:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
     }
     return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }

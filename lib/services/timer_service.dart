@@ -3,7 +3,6 @@ import 'package:flutter/foundation.dart';
 
 class TimerService {
   Timer? _sleepTimer;
-  Timer? _fileCountTimer;
   Timer? _countdownUpdateTimer; // 用于每秒更新倒计时的定时器
   
   int _maxFiles = 0;
@@ -22,6 +21,19 @@ class TimerService {
   bool get isFileCountTimerActive => _maxFiles > 0;
   int get playedFilesCount => _playedFiles;
   int get maxFilesCount => _maxFiles;
+
+  /// ✅ 统一出口：控制器已关闭时静默忽略，避免 dispose 后写入抛 StateError
+  void _emitCountdown(TimerInfo? info) {
+    if (!_countdownUpdateController.isClosed) {
+      _countdownUpdateController.add(info);
+    }
+  }
+
+  void _emitComplete(TimerType type) {
+    if (!_timerCompleteController.isClosed) {
+      _timerCompleteController.add(type);
+    }
+  }
   
   /// 获取睡眠定时器剩余时间
   Duration? get sleepTimerRemaining {
@@ -42,7 +54,7 @@ class TimerService {
     debugPrint('📁 设置文件计数定时器: 播放 $maxFiles 个文件后停止');
     
     // 立即发送一次当前状态
-    _countdownUpdateController.add(TimerInfo.fileCount(
+    _emitCountdown(TimerInfo.fileCount(
       played: _playedFiles,
       total: _maxFiles,
     ));
@@ -51,26 +63,29 @@ class TimerService {
   void clearFileCountTimer() {
     _maxFiles = 0;
     _playedFiles = 0;
-    _countdownUpdateController.add(null); // 通知 UI 清除
+    _emitCountdown(null); // 通知 UI 清除
   }
 
   void incrementPlayedFiles() {
+    // ✅ 未启用文件计数定时器时不计入
+    if (_maxFiles <= 0) return;
+
     _playedFiles++;
     
-    debugPrint('📁 已播放 ${_playedFiles}/${_maxFiles} 个文件');
+    debugPrint('📁 已播放 $_playedFiles/$_maxFiles 个文件');
     
     // 发送更新到 UI
-    if (_maxFiles > 0) {
-      _countdownUpdateController.add(TimerInfo.fileCount(
-        played: _playedFiles,
-        total: _maxFiles,
-      ));
-    }
+    _emitCountdown(TimerInfo.fileCount(
+      played: _playedFiles,
+      total: _maxFiles,
+    ));
     
-    if (_maxFiles > 0 && _playedFiles >= _maxFiles) {
+    if (_playedFiles >= _maxFiles) {
       debugPrint('📁 文件计数定时器到期，停止播放');
-      _timerCompleteController.add(TimerType.fileCount);
-      stop();
+      // ✅ 先标记失效再派发完成事件，且不调用 stop()：
+      // stop() 会立即推 null 把“n/n”计数清掉，属于 UI 闪烁。
+      _maxFiles = 0;
+      _emitComplete(TimerType.fileCount);
     }
   }
 
@@ -88,7 +103,7 @@ class TimerService {
     // 启动主定时器（到时触发）
     _sleepTimer = Timer(duration, () {
       debugPrint('⏰ 睡眠定时器到期');
-      _timerCompleteController.add(TimerType.sleep);
+      _emitComplete(TimerType.sleep);
       _cleanupTimers();
     });
     
@@ -96,7 +111,7 @@ class TimerService {
     _countdownUpdateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       final remaining = sleepTimerRemaining;
       if (remaining != null) {
-        _countdownUpdateController.add(TimerInfo.sleep(remaining: remaining));
+        _emitCountdown(TimerInfo.sleep(remaining: remaining));
         
         // 如果时间到了，停止更新定时器
         if (remaining <= Duration.zero) {
@@ -108,7 +123,7 @@ class TimerService {
     });
     
     // 立即发送一次当前剩余时间
-    _countdownUpdateController.add(TimerInfo.sleep(remaining: sleepTimerRemaining));
+    _emitCountdown(TimerInfo.sleep(remaining: sleepTimerRemaining));
   }
 
   void stop() {
@@ -129,13 +144,17 @@ class TimerService {
     _countdownUpdateTimer = null;
     _sleepTimerDuration = null;
     _sleepTimerStartTime = null;
-    _countdownUpdateController.add(null); // 通知 UI 定时器已清除
+    _emitCountdown(null); // 通知 UI 定时器已清除
   }
 
   void dispose() {
     stop();
-    _timerCompleteController.close();
-    _countdownUpdateController.close();
+    if (!_timerCompleteController.isClosed) {
+      _timerCompleteController.close();
+    }
+    if (!_countdownUpdateController.isClosed) {
+      _countdownUpdateController.close();
+    }
   }
   
   /// 格式化时长显示

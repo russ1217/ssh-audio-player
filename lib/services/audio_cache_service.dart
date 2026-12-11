@@ -85,6 +85,8 @@ class AudioCacheService {
       }
       _cacheDir = dir;
       _initialized = true;
+      // ✅ 清理上次异常退出（进程被杀/看门狗中止）遗留的 .part 半成品
+      await _cleanupPartFiles(dir);
       _fileCount = await _scanFileCount();
       debugPrint('💾 音频缓存目录就绪: ${dir.path} ($_fileCount 个文件)');
     } catch (e) {
@@ -118,6 +120,25 @@ class AudioCacheService {
     return File(
       '${dir.path}/${cacheKey(remotePath)}.${_extensionOf(remotePath)}',
     );
+  }
+
+  Future<void> _cleanupPartFiles(Directory dir) async {
+    try {
+      var removed = 0;
+      await for (final entity in dir.list()) {
+        if (entity is File && entity.path.endsWith('.part')) {
+          try {
+            await entity.delete();
+            removed++;
+          } catch (_) {}
+        }
+      }
+      if (removed > 0) {
+        debugPrint('🧹 清理未完成的缓存文件: $removed 个');
+      }
+    } catch (e) {
+      debugPrint('⚠️ 清理未完成缓存失败: $e');
+    }
   }
 
   /// 返回可用的本地缓存路径，未缓存或文件异常时返回 null
@@ -213,11 +234,17 @@ class AudioCacheService {
     var lastSampleMs = DateTime.now().millisecondsSinceEpoch;
     var lastProgressMs = lastSampleMs;
     var lowSpeedSamples = 0;
+    // ✅ 看门狗超时后置位：SFTP 读取无法从外部取消，
+    // 让进度回调在下一个分块处主动抛错以中断底层下载
+    var aborted = false;
 
     final download = _sshService.downloadFileStreaming(
       remotePath: remotePath,
       localPath: localPath,
       progressCallback: (downloaded, total) {
+        if (aborted) {
+          throw const _CacheAborted('下载超时');
+        }
         lastProgressMs = DateTime.now().millisecondsSinceEpoch;
         if (generation != _generation) {
           throw const _CacheAborted('任务已取消');
@@ -254,6 +281,7 @@ class AudioCacheService {
       if (finished) break;
       if (DateTime.now().millisecondsSinceEpoch - lastProgressMs >
           _inactivityTimeoutMs) {
+        aborted = true;
         throw const _CacheAborted('下载长时间无响应');
       }
     }

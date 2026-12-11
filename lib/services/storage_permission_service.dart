@@ -26,6 +26,38 @@ class StoragePermissionService {
       final androidVersion = await _getAndroidVersion();
       debugPrint('📱 Android版本: $androidVersion (API Level)');
       
+      // ✅ 版本未知时不能直接假定为高版本：
+      // Android 13+ 没有存储权限、Android 12- 没有媒体权限，
+      // 因此两条路都试一次，任一授予即视为通过。
+      if (androidVersion <= 0) {
+        debugPrint('📱 Android 版本未知，同时尝试媒体权限与存储权限...');
+        final mediaStatuses = await [
+          Permission.audio,
+          Permission.videos,
+        ].request();
+        final mediaGranted = mediaStatuses[Permission.audio]?.isGranted == true &&
+            mediaStatuses[Permission.videos]?.isGranted == true;
+        if (mediaGranted) {
+          debugPrint('✅ 媒体权限已授予（版本未知兜底）');
+          return true;
+        }
+
+        final storageStatus = await Permission.storage.request();
+        if (storageStatus.isGranted) {
+          debugPrint('✅ 存储权限已授予（版本未知兜底）');
+          return true;
+        }
+
+        if (mediaStatuses[Permission.audio]?.isPermanentlyDenied == true ||
+            mediaStatuses[Permission.videos]?.isPermanentlyDenied == true ||
+            storageStatus.isPermanentlyDenied) {
+          debugPrint('⚠️ 权限被永久拒绝，引导用户去设置');
+          await openAppSettingsPage();
+        }
+        debugPrint('❌ 媒体/存储权限均未授予');
+        return false;
+      }
+
       // Android 13+ (API 33+) 使用新的媒体权限
       if (androidVersion >= 33) {
         debugPrint('📱 Android 13+，检查媒体权限...');
@@ -123,10 +155,10 @@ class StoragePermissionService {
       debugPrint('⚠️ 通过MethodChannel获取Android版本失败: $e');
       debugPrint('🔄 尝试从Build.VERSION获取...');
       
-      // 备用方案：使用DeviceInfoPlugin或其他方式
-      // 这里暂时使用一个合理的默认值
-      _cachedAndroidVersion = 34; // 假设为Android 14
-      debugPrint('⚠️ 使用默认Android版本: $_cachedAndroidVersion');
+      // 备用方案：无法获知版本时返回 -1，由调用方走双路兜底（
+      // 旧实现默认 34，会让 Android 12- 设备误走 Android 13+ 分支）
+      _cachedAndroidVersion = -1;
+      debugPrint('⚠️ Android 版本未知，将使用双路权限兜底');
       return _cachedAndroidVersion!;
     }
   }

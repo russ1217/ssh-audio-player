@@ -144,6 +144,9 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   AudioPlayer? _audioPlayer;
   bool _isInitialized = false;
 
+  /// ✅ 完成事件去重：completed 状态可能被多次上报，重复 add 会导致上层连续跳歌
+  bool _completionDispatched = false;
+
   final ConcatenatingAudioSource _playlist = ConcatenatingAudioSource(
     children: [],
   );
@@ -152,6 +155,16 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   AudioSession? _audioSession;
   StreamSubscription<AudioInterruptionEvent>? _interruptionSubscription;
   StreamSubscription<void>? _noisySubscription;
+
+  /// 本次暂停是否由系统打断（来电等）引起，用于中断结束后自动续播
+  bool _interruptedBySystem = false;
+
+  /// 用于作废过期的“中断结束自动续播”请求
+  int _interruptionToken = 0;
+
+  /// 中断结束后延迟多少毫秒再请求续播（给系统释放音频焦点留时间）
+  static const Duration _interruptionResumeDelay =
+      Duration(milliseconds: 800);
 
   // ✅ 最近一次广播的播放器状态
   PlayerState _state = PlayerState.idle;
@@ -259,9 +272,15 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
       _interruptionSubscription = _audioSession!.interruptionEventStream.listen(
         (event) {
           debugPrint('🎧 音频中断事件: begin=${event.begin}, type=${event.type}');
-          // 中断结束时（begin=false）不自动恢复播放，统一由用户点播放键恢复
           if (event.begin) {
-            _pauseByInterruption();
+            // 系统打断：暂停并标记，待中断结束后自动续播
+            _interruptedBySystem = _pauseByInterruption();
+            if (_interruptedBySystem) {
+              onInterruptionBegan?.call();
+            }
+          } else if (_interruptedBySystem) {
+            _interruptedBySystem = false;
+            _scheduleInterruptionResume();
           }
         },
         onError: (Object e) {
@@ -269,11 +288,11 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
         },
       );
 
-      // 拔出耳机 / 蓝牙断连
+      // 拔出耳机 / 蓝牙断连：只暂停，不自动续播（属于用户意图）
       _noisySubscription = _audioSession!.becomingNoisyEventStream.listen(
         (_) {
           debugPrint('🎧 音频输出设备已断开（becoming noisy），暂停播放');
-          _pauseByInterruption();
+          _pauseByInterruption(countAsInterruption: false);
         },
         onError: (Object e) {
           debugPrint('⚠️ becomingNoisy 监听异常: $e');
@@ -284,13 +303,16 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     }
   }
 
-  /// 系统打断时立即暂停，并广播状态，保证界面与实际播放状态一致
-  void _pauseByInterruption() {
+  /// 系统打断时立即暂停，并广播状态
+  ///
+  /// 返回本次暂停是否应计作“系统打断”（用于中断结束后自动续播）；
+  /// 播放器本来就没在播放时返回 false。
+  bool _pauseByInterruption({bool countAsInterruption = true}) {
     final player = _audioPlayer;
-    if (!_isInitialized || player == null) return;
+    if (!_isInitialized || player == null) return false;
     if (!player.playing) {
       debugPrint('ℹ️ 播放器当前并未在播放，忽略打断暂停');
-      return;
+      return false;
     }
 
     // 打断回调中不能阻塞，直接发送暂停请求
@@ -298,6 +320,35 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
       debugPrint('⚠️ 打断暂停失败: $e');
     });
     _broadcastState(PlayerState.paused);
+    return countAsInterruption;
+  }
+
+  /// 中断结束后延迟回调上层，请求自动续播
+  ///
+  /// 延迟期间若用户自己操作了播放/暂停，或已重新开始播放，则放弃本次续播。
+  void _scheduleInterruptionResume() {
+    final token = ++_interruptionToken;
+    debugPrint('🎧 音频中断结束，${_interruptionResumeDelay.inMilliseconds}ms 后请求自动续播');
+    Future<void>.delayed(_interruptionResumeDelay, () {
+      if (token != _interruptionToken) {
+        debugPrint('ℹ️ 自动续播请求已过期，忽略');
+        return;
+      }
+      final player = _audioPlayer;
+      if (player == null || !_isInitialized) return;
+      if (player.playing) {
+        debugPrint('ℹ️ 中断结束后已在播放，跳过自动续播');
+        return;
+      }
+      debugPrint('🎧 通知上层自动续播');
+      onInterruptionEnded?.call();
+    });
+  }
+
+  /// 作废尚未执行的自动续播（切换数据源、停止播放、用户操作时调用）
+  void _cancelInterruptionResume() {
+    _interruptionToken++;
+    _interruptedBySystem = false;
   }
 
   /// 广播播放器状态（内部统一入口，便于同步 _state）
@@ -353,9 +404,18 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
           mappedState = state.playing ? PlayerState.playing : PlayerState.paused;
           break;
         case ProcessingState.completed:
-          _completeController.add(null); // 保留原有的完成事件
+          // ✅ 去重：只要还没派发过完成事件才 add
+          if (!_completionDispatched) {
+            _completionDispatched = true;
+            _completeController.add(null); // 保留原有的完成事件
+          }
           mappedState = PlayerState.completed;
           break;
+      }
+
+      // ✅ 离开 completed 状态后重置去重标记，便于下一曲正常触发
+      if (state.processingState != ProcessingState.completed) {
+        _completionDispatched = false;
       }
 
       _broadcastState(mappedState);
@@ -389,6 +449,7 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   @override
   Future<void> playFile(String filePath, {bool isVideo = false}) async {
     if (!_isInitialized || _audioPlayer == null) return;
+    _cancelInterruptionResume();
     
     try {
       debugPrint('🎵 准备播放文件: $filePath');
@@ -431,6 +492,7 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   @override
   Future<void> playUrl(String url, {bool isVideo = false}) async {
     if (!_isInitialized || _audioPlayer == null) return;
+    _cancelInterruptionResume();
     try {
       debugPrint('🎵 准备播放 URL: $url');
       
@@ -454,12 +516,16 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     } catch (e, stackTrace) {
       debugPrint('❌ 播放 URL 失败: $e');
       debugPrint('堆栈: $stackTrace');
+      // ✅ 关键修复：向上抛出。旧实现吞掉异常，调用方会死等
+      // duration > 0 直到超时，错误被完全隐藏。
+      rethrow;
     }
   }
 
   @override
   Future<void> setUrlWithoutPlay(String url, {bool isVideo = false}) async {
     if (!_isInitialized || _audioPlayer == null) return;
+    _cancelInterruptionResume();
     try {
       debugPrint('🎵 准备加载 URL（不播放）: $url');
       
@@ -481,6 +547,8 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     } catch (e, stackTrace) {
       debugPrint('❌ 加载 URL 失败: $e');
       debugPrint('堆栈: $stackTrace');
+      // ✅ 同上：异常必须上抛，否则上层会把失败当成"加载成功但无时长"
+      rethrow;
     }
   }
 
@@ -493,7 +561,6 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
     await _ensureAudioSessionActive();
 
     debugPrint('▶️ 发送播放请求...');
-    _broadcastState(PlayerState.playing);
 
     // ⚠️ 关键：just_audio 的 play() 返回的 Future 要等到"暂停/播放结束"才完成，
     // 这里绝不能 await，否则调用方会被长时间挂起（表现出来就是按了播放键没反应）
@@ -569,6 +636,7 @@ class _MobileAudioPlayerService extends AudioPlayerServiceBase {
   @override
   Future<void> stop() async {
     if (!_isInitialized || _audioPlayer == null) return;
+    _cancelInterruptionResume();
     try {
       await _audioPlayer!.stop();
     } catch (e) {

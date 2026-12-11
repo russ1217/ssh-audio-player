@@ -20,7 +20,15 @@ class SSHService {
   bool get isConnected => _client != null;
 
   int _reconnectAttempts = 0;
+  // ✅ 重入保护：心跳与手动重连不能同时进行
+  bool _reconnecting = false;
   // ✅ 移除最大重试次数限制，改为持续周期性检测
+
+  void _emitConnectionStatus(bool connected) {
+    if (!_connectionStatusController.isClosed) {
+      _connectionStatusController.add(connected);
+    }
+  }
 
   /// 启动心跳检测
   void startHeartbeat() {
@@ -32,48 +40,58 @@ class SSHService {
   void _startHeartbeatTimer(Duration interval) {
     _heartbeatTimer?.cancel(); // ✅ 修复：先取消旧定时器
     _heartbeatTimer = Timer.periodic(interval, (_) async {
-      if (_client != null) {
-        final isConnected = await checkConnection();
-        if (!isConnected) {
-          debugPrint('⚠️ 心跳检测：SSH 连接已断开');
-          _connectionStatusController.add(false);
+      // ✅ 关键修复：只要还有配置就继续检测，不再以 _client != null 为前提。
+      // 旧逻辑中 checkConnection 失败会把 _client 置 null，而后续 tick 又用
+      // _client != null 作为前提，导致自动重连实际只尝试一次。
+      if (_currentConfig == null) {
+        _emitConnectionStatus(false);
+        return;
+      }
 
-          // ✅ 关键修改：持续尝试重连，不限制次数
-          if (_currentConfig != null) {
-            _reconnectAttempts++;
-            debugPrint('🔄 心跳检测：尝试自动重连 (第 $_reconnectAttempts 次)...');
-            try {
-              final reconnectSuccess = await reconnect().timeout(
-                const Duration(seconds: 20),
-                onTimeout: () {
-                  throw TimeoutException('重连超时');
-                },
-              );
-              _connectionStatusController.add(reconnectSuccess);
-              if (reconnectSuccess) {
-                debugPrint('✅ 心跳检测：自动重连成功（共尝试 $_reconnectAttempts 次）');
-                _reconnectAttempts = 0; // 重置重试计数
-                // 重连成功后，恢复正常心跳间隔
-                _startHeartbeatTimer(heartbeatIntervalNormal);
-              } else {
-                debugPrint('❌ 心跳检测：自动重连失败，将在 ${heartbeatIntervalDisconnected.inSeconds} 秒后重试...');
-                // 重连失败，使用快速心跳间隔继续重试
-                _startHeartbeatTimer(heartbeatIntervalDisconnected);
-              }
-            } catch (e) {
-              debugPrint('❌ 心跳检测：重连异常 - $e，将在 ${heartbeatIntervalDisconnected.inSeconds} 秒后重试...');
-              _connectionStatusController.add(false);
-              // 重连异常，使用快速心跳间隔继续重试
-              _startHeartbeatTimer(heartbeatIntervalDisconnected);
-            }
-          } else {
-            debugPrint('⚠️ 心跳检测：无 SSH 配置，无法重连');
-            _connectionStatusController.add(false);
-          }
-        } else {
+      // ✅ 防止上一轮重连未结束时叠加重试
+      if (_reconnecting) {
+        debugPrint('⏳ 心跳检测：上一次重连尚未结束，跳过本轮');
+        return;
+      }
+
+      _reconnecting = true;
+      try {
+        final isConnected = await checkConnection();
+        if (isConnected) {
           _reconnectAttempts = 0; // 重置重试计数
-          _connectionStatusController.add(true);
+          _emitConnectionStatus(true);
+          return;
         }
+
+        debugPrint('⚠️ 心跳检测：SSH 连接已断开');
+        _emitConnectionStatus(false);
+
+        _reconnectAttempts++;
+        debugPrint('🔄 心跳检测：尝试自动重连 (第 $_reconnectAttempts 次)...');
+        try {
+          final reconnectSuccess = await reconnect().timeout(
+            const Duration(seconds: 20),
+            onTimeout: () => throw TimeoutException('重连超时'),
+          );
+          _emitConnectionStatus(reconnectSuccess);
+          if (reconnectSuccess) {
+            debugPrint('✅ 心跳检测：自动重连成功（共尝试 $_reconnectAttempts 次）');
+            _reconnectAttempts = 0; // 重置重试计数
+            // 重连成功后，恢复正常心跳间隔
+            _startHeartbeatTimer(heartbeatIntervalNormal);
+          } else {
+            debugPrint('❌ 心跳检测：自动重连失败，将在 ${heartbeatIntervalDisconnected.inSeconds} 秒后重试...');
+            // 重连失败，使用快速心跳间隔继续重试
+            _startHeartbeatTimer(heartbeatIntervalDisconnected);
+          }
+        } catch (e) {
+          debugPrint('❌ 心跳检测：重连异常 - $e，将在 ${heartbeatIntervalDisconnected.inSeconds} 秒后重试...');
+          _emitConnectionStatus(false);
+          // 重连异常，使用快速心跳间隔继续重试
+          _startHeartbeatTimer(heartbeatIntervalDisconnected);
+        }
+      } finally {
+        _reconnecting = false;
       }
     });
     
@@ -89,14 +107,23 @@ class SSHService {
 
   /// 检查连接是否真正有效
   Future<bool> checkConnection() async {
-    if (_client == null) return false;
+    final client = _client;
+    if (client == null) return false;
     try {
-      await _client!.run('echo ok');
+      await client.run('echo ok').timeout(const Duration(seconds: 10));
       return true;
     } catch (e) {
       debugPrint('⚠️ SSH 连接已断开: $e');
-      _client = null;
+      // ✅ 关键修复：失败时真正关闭底层连接，避免句柄泄漏；
+      // 清空引用后由心跳定时器根据 _currentConfig 继续重连
+      try {
+        _sftp?.close();
+      } catch (_) {}
+      try {
+        client.close();
+      } catch (_) {}
       _sftp = null;
+      _client = null;
       return false;
     }
   }
@@ -112,28 +139,39 @@ class SSHService {
   /// ✅ 主动检查SSH连接并立即重连（供外部调用）
   Future<bool> checkAndReconnectIfNeeded() async {
     debugPrint('🔍 主动检查SSH连接状态...');
-    
-    final isConnected = await checkConnection();
-    
-    if (!isConnected && _currentConfig != null) {
-      debugPrint('⚠️ SSH连接已断开，立即尝试重连...');
-      return await reconnect();
-    } else if (isConnected) {
-      debugPrint('✅ SSH连接正常');
-      return true;
-    } else {
-      debugPrint('⚠️ 无SSH配置，无法重连');
-      return false;
+
+    // ✅ 与心跳重入保护共用同一个标志，避免两条重连链路同时执行
+    if (_reconnecting) {
+      debugPrint('⏳ 已有重连任务在执行，跳过本次主动检查');
+      return isConnected;
+    }
+    _reconnecting = true;
+    try {
+      final isConnected = await checkConnection();
+
+      if (!isConnected && _currentConfig != null) {
+        debugPrint('⚠️ SSH连接已断开，立即尝试重连...');
+        return await reconnect();
+      } else if (isConnected) {
+        debugPrint('✅ SSH连接正常');
+        return true;
+      } else {
+        debugPrint('⚠️ 无SSH配置，无法重连');
+        return false;
+      }
+    } finally {
+      _reconnecting = false;
     }
   }
 
   /// 连接到 SSH 服务器
   Future<bool> connect(SSHConfig config) async {
+    SSHSocket? socket;
     try {
       await disconnect();
 
       // 添加连接超时处理（15秒）
-      final socket = await SSHSocket.connect(
+      socket = await SSHSocket.connect(
         config.host,
         config.port,
         timeout: const Duration(seconds: 15),
@@ -184,6 +222,15 @@ class SSHService {
       return true;
     } catch (e) {
       debugPrint('❌ SSH 连接失败: $e');
+      try {
+        _sftp?.close();
+      } catch (_) {}
+      try {
+        _client?.close();
+      } catch (_) {}
+      try {
+        socket?.close();
+      } catch (_) {}
       _client = null;
       _sftp = null;
       // 注意：不清空 _currentConfig，因为重连需要它
@@ -211,7 +258,7 @@ class SSHService {
       for (final item in items) {
         if (item.filename == '.' || item.filename == '..') continue;
 
-        final isDirectory = item.attr.isDirectory ?? false;
+        final isDirectory = item.attr.isDirectory;
         final size = item.attr.size;
         final filePath = path.endsWith('/') ? '$path${item.filename}' : '$path/${item.filename}';
 
@@ -383,6 +430,17 @@ class SSHService {
   /// 释放资源
   void dispose() {
     stopHeartbeat();
-    _connectionStatusController.close();
+    _reconnecting = false;
+    try {
+      _sftp?.close();
+    } catch (_) {}
+    try {
+      _client?.close();
+    } catch (_) {}
+    _sftp = null;
+    _client = null;
+    if (!_connectionStatusController.isClosed) {
+      _connectionStatusController.close();
+    }
   }
 }

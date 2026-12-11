@@ -148,14 +148,20 @@ class MainActivity : FlutterActivity() {
                 // 否则来电/音频焦点丢失导致的暂停会被当成"用户主动暂停"，
                 // 影响后续恢复播放的判断
                 val isSystemForced = intent?.getBooleanExtra("isSystemForced", false) ?: false
-                println("📡 MainActivity 收到媒体控制命令: $action (isSystemForced=$isSystemForced)")
+                // ✅ 是否允许“焦点/打断结束后自动续播”（来电为 true，其他应用抢焦点为 false）
+                val allowAutoResume = intent?.getBooleanExtra("allowAutoResume", true) ?: true
+                // ✅ 拖动目标位置（毫秒），仅 seek 命令使用
+                val positionMs = intent?.getLongExtra("position", 0L) ?: 0L
+                println("📡 MainActivity 收到媒体控制命令: $action (isSystemForced=$isSystemForced, allowAutoResume=$allowAutoResume, position=$positionMs)")
 
                 // 通过 MethodChannel 将命令转发到 Flutter 层
                 flutterEngine?.dartExecutor?.binaryMessenger?.let { messenger ->
                     val channel = MethodChannel(messenger, "com.audioplayer.ssh_audio_player/media_control")
                     channel.invokeMethod("onMediaControl", mapOf(
                         "action" to action,
-                        "isSystemForced" to isSystemForced
+                        "isSystemForced" to isSystemForced,
+                        "allowAutoResume" to allowAutoResume,
+                        "position" to positionMs
                     ))
                 }
             }
@@ -281,16 +287,21 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        Log.d("MainActivity", "🗑️ MainActivity onDestroy 被调用")
-        
-        try {
-            // ✅ 关键修复：Activity销毁时也要停止前台服务
-            // 这确保了即使服务还在启动过程中，也能被正确停止
-            val serviceIntent = Intent(this, BackgroundPlayerService::class.java)
-            stopService(serviceIntent)
-            Log.d("MainActivity", "✅ MainActivity: 已请求停止后台服务")
-        } catch (e: Exception) {
-            Log.e("MainActivity", "⚠️ MainActivity: 停止服务失败: ${e.message}")
+        Log.d("MainActivity", "🗑️ MainActivity onDestroy 被调用, isFinishing=$isFinishing, isChangingConfigurations=$isChangingConfigurations")
+
+        // ✅ 关键修复：只在 Activity 真正结束（用户退出应用）时停服务。
+        // 旧实现无条件 stopService，旋转屏幕/主题切换/系统回收导致的 Activity
+        // 重建会把后台播放一起中断。
+        if (isFinishing && !isChangingConfigurations) {
+            try {
+                val serviceIntent = Intent(this, BackgroundPlayerService::class.java)
+                stopService(serviceIntent)
+                Log.d("MainActivity", "✅ MainActivity: 已请求停止后台服务")
+            } catch (e: Exception) {
+                Log.e("MainActivity", "⚠️ MainActivity: 停止服务失败: ${e.message}")
+            }
+        } else {
+            Log.d("MainActivity", "ℹ️ Activity 重建中，保留后台服务与播放状态")
         }
         
         try {

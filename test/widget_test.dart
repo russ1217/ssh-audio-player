@@ -1,30 +1,30 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+// 基础单元测试：原本这里是 Flutter 模板的 Counter 测试，
+// 但本项目没有计数器，`flutter test` 必然失败。
+// 这里改为验证缓存键生成的稳定性（纯 Dart，不依赖平台插件）。
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-import 'package:ssh_audio_player/main.dart';
+import 'package:ssh_audio_player/services/audio_cache_service.dart';
+import 'package:ssh_audio_player/services/ssh_service.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  group('AudioCacheService.cacheKey', () {
+    test('相同远程路径得到稳定键，不同路径得到不同键', () {
+      final service = AudioCacheService(SSHService());
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+      final key1 = service.cacheKey('/music/中文 名称.mp3');
+      final key2 = service.cacheKey('/music/中文 名称.mp3');
+      final key3 = service.cacheKey('/music/another.mp3');
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+      expect(key1, key2);
+      expect(key1, isNot(key3));
+    });
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    test('缓存键为 16 位十六进制串', () {
+      final service = AudioCacheService(SSHService());
+      final key = service.cacheKey('/a/b/c.flac');
+
+      expect(key.length, 16);
+      expect(RegExp(r'^[0-9a-f]{16}$').hasMatch(key), isTrue);
+    });
   });
 }

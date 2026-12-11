@@ -43,6 +43,9 @@ class AppProvider extends ChangeNotifier {
   // ✅ 新增：用于强制刷新文件列表的计数器
   int _refreshCounter = 0;
 
+  // ✅ 目录加载令牌：并发加载时只保留最新一轮结果
+  int _loadToken = 0;
+
   // Getters
   bool get isLocalMode => _isLocalMode;
 
@@ -63,11 +66,21 @@ class AppProvider extends ChangeNotifier {
   int _cacheFileCount = 0;
   bool _isPlayingFromCache = false; // 当前播放源是否为本地缓存文件
 
+  // ✅ 防重入：SSH 断开事件可能被多条链路同时触发
+  bool _handlingSSHDisconnect = false;
+  // ✅ 前台服务只需启动一次，避免每次播放都等 800ms
+  bool _foregroundServiceStarted = false;
+
   // 播放器状态
   bool _isPlaying = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
-  Duration _lastPositionForStateCheck = Duration.zero; // ✅ 用于智能判断播放状态的上一次位置
+
+  // ✅ MediaSession（蓝牙/车机）上报状态
+  String? _lastReportedMetadataTitle; // 最近一次上报的曲目标题
+  int _lastReportedMetadataDurationMs = 0; // 最近一次上报的曲目时长，用于去重
+  DateTime _lastMediaSessionPositionPush =
+      DateTime.fromMillisecondsSinceEpoch(0); // 位置上报节流时间戳
 
   // Getters
   SSHService get sshService => _sshService;
@@ -146,11 +159,21 @@ class AppProvider extends ChangeNotifier {
     }
     
     // SSH模式下才需要关注网络状态
-    if (_isPlaying && _currentPlayingFile != null) {
-      debugPrint('ℹ️ SSH模式下网络断开，将由SSH心跳检测或应用恢复时处理');
-      
-      // ✅ 新增：标记SSH可能已断开，但不立即清除连接标志
-      // 让心跳检测和流式服务来确认和處理
+    // ✅ 注意：不要求 _isPlaying 仍为 true——断流后播放器可能已经自行进入 idle
+    if (_currentPlayingFile != null && !_userManuallyPaused) {
+      // ✅ 记录断点并标记待恢复：网络恢复后自动续播（与来电打断一致，无需手动按键）
+      final playerPosition = _audioPlayerService.currentPosition;
+      final breakPosition =
+          playerPosition > Duration.zero ? playerPosition : _position;
+      if (breakPosition > Duration.zero) {
+        _playbackPositionBeforeDisconnect = breakPosition;
+        _position = breakPosition;
+      }
+      if (!_isPlayingFromCache) {
+        _needResumeOnReconnect = true;
+      }
+      debugPrint('💾 网络断开：记录断点 $_playbackPositionBeforeDisconnect，'
+          '缓存播放=$_isPlayingFromCache，等待网络恢复自动续播');
     }
   }
 
@@ -230,7 +253,8 @@ class AppProvider extends ChangeNotifier {
     _streamingService.onSshDisconnected = () {
       debugPrint('🔄 流式服务检测到 SSH 断开，准备恢复播放...');
       // 流式服务的 SSH 断开，触发自动恢复
-      if (_isPlaying && _currentPlayingFile != null) {
+      // ✅ 不要求 _isPlaying 仍为 true：断流后播放器可能已经自行进入 idle
+      if (_currentPlayingFile != null && !_userManuallyPaused) {
         _handleSSHDisconnected();
       }
     };
@@ -287,8 +311,9 @@ class AppProvider extends ChangeNotifier {
       _isSSHConnected = isConnected;
       if (!isConnected) {
         debugPrint('⚠️ SSH 连接已断开');
-        // SSH 断开时，如果正在使用流式播放，尝试自动恢复
-        if (_isPlaying && _currentPlayingFile != null) {
+        // SSH 断开时，如果仍在播放列表中，尝试自动恢复
+        // ✅ 不要求 _isPlaying 仍为 true：断流后播放器可能已经自行进入 idle
+        if (_currentPlayingFile != null && !_userManuallyPaused) {
           debugPrint('🔄 心跳检测：SSH 断开，准备断网恢复');
           _handleSSHDisconnected();
         }
@@ -300,7 +325,9 @@ class AppProvider extends ChangeNotifier {
           if (_userManuallyPaused) {
             debugPrint('⚠️ 用户已主动暂停，网络恢复后不自动恢复播放');
             _needResumeOnReconnect = false;
-            return;
+          } else {
+            debugPrint('🔄 心跳重连成功，自动续播');
+            unawaited(_resumePlaybackAfterReconnect());
           }
         }
       }
@@ -312,50 +339,68 @@ class AppProvider extends ChangeNotifier {
   bool _needResumeOnReconnect = false; // 唯一标志位：是否需要在重连后恢复播放
   Duration? _playbackPositionBeforeDisconnect; // 断点位置（不清除，直到下次断开时覆盖）
   bool _isResuming = false; // 正在执行恢复流程（防止并发）
+  bool _autoResumePending = false; // 自动续播已排队，避免来电结束事件重复触发
+  bool _systemInterrupted = false; // 本次暂停来自系统打断（来电/焦点丢失），可自动续播
   bool _userManuallyPaused = false; // 用户主动暂停标记
+  Timer? _resumeRetryTimer; // 自动续播失败后的重试定时器
+  int _resumeRetryCount = 0; // 连续自动续播失败次数
 
   /// SSH 断开时保存播放状态并停止播放
   Future<void> _handleSSHDisconnected() async {
-    debugPrint('🔍 _handleSSHDisconnected 被调用, _userManuallyPaused=$_userManuallyPaused, _isLocalMode=$_isLocalMode');
-    
-    // ✅ 关键修复：本地模式下不应该触发SSH断开处理
-    if (_isLocalMode) {
-      debugPrint('ℹ️ 本地模式，忽略SSH断开事件');
+    // ✅ 防重入：断网时心跳、网络监听、播放器异常可能同时触发，
+    // 重复执行会把已经重建好的断点位置再覆盖/清空
+    if (_handlingSSHDisconnect) {
+      debugPrint('⏳ 已在处理 SSH 断开事件，跳过重复触发');
       return;
     }
-    
-    // ✅ 防御性检查：如果用户主动暂停，不需要恢复
-    if (_userManuallyPaused) {
-      debugPrint('⚠️ 用户已主动暂停，不进行断网恢复准备');
-      _needResumeOnReconnect = false;
-      return;
-    }
-    
-    // ✅ 获取当前播放位置
-    final currentPosition = _audioPlayerService.currentPosition;
-    if (currentPosition > Duration.zero) {
-      _playbackPositionBeforeDisconnect = currentPosition;
-      debugPrint('💾 保存断点位置: $_playbackPositionBeforeDisconnect');
-    } else {
-      debugPrint('⚠️ 播放器位置无效 ($currentPosition)，无法保存断点');
-      _needResumeOnReconnect = false;
-      return;
-    }
-    
-    // ✅ 设置恢复标志
-    _needResumeOnReconnect = true;
-    
-    // ✅ 停止当前播放（SSH 已断开，流式服务无法工作）
+    _handlingSSHDisconnect = true;
     try {
-      await _audioPlayerService.stop();
-      await _streamingService.stop();
-    } catch (e) {
-      debugPrint('⚠️ 停止播放异常（可忽略）: $e');
+      debugPrint('🔍 _handleSSHDisconnected 被调用, _userManuallyPaused=$_userManuallyPaused, _isLocalMode=$_isLocalMode');
+      
+      // ✅ 关键修复：本地模式下不应该触发SSH断开处理
+      if (_isLocalMode) {
+        debugPrint('ℹ️ 本地模式，忽略SSH断开事件');
+        return;
+      }
+      
+      // ✅ 防御性检查：如果用户主动暂停，不需要恢复
+      if (_userManuallyPaused) {
+        debugPrint('⚠️ 用户已主动暂停，不进行断网恢复准备');
+        _needResumeOnReconnect = false;
+        return;
+      }
+      
+      // ✅ 获取当前播放位置（播放器已因断流归零时回退到 UI 记录的位置）
+      final playerPosition = _audioPlayerService.currentPosition;
+      final currentPosition =
+          playerPosition > Duration.zero ? playerPosition : _position;
+      if (currentPosition > Duration.zero) {
+        _playbackPositionBeforeDisconnect = currentPosition;
+        debugPrint('💾 保存断点位置: $_playbackPositionBeforeDisconnect');
+      } else if (_playbackPositionBeforeDisconnect == null) {
+        // ✅ 已有断点时不覆盖，避免重复触发把断点弄丢
+        debugPrint('⚠️ 播放器位置无效 ($currentPosition)，无法保存断点');
+        _needResumeOnReconnect = false;
+        return;
+      }
+      
+      // ✅ 设置恢复标志
+      _needResumeOnReconnect = true;
+      
+      // ✅ 停止当前播放（SSH 已断开，流式服务无法工作）
+      try {
+        await _audioPlayerService.stop();
+        await _streamingService.stop();
+      } catch (e) {
+        debugPrint('⚠️ 停止播放异常（可忽略）: $e');
+      }
+      _isPlaying = false;
+      
+      debugPrint('ℹ️ 已准备好在 SSH 重连后恢复播放');
+      notifyListeners();
+    } finally {
+      _handlingSSHDisconnect = false;
     }
-    _isPlaying = false;
-    
-    debugPrint('ℹ️ 已准备好在 SSH 重连后恢复播放');
-    notifyListeners();
   }
 
   /// SSH 重连后恢复播放
@@ -374,7 +419,15 @@ class AppProvider extends ChangeNotifier {
       debugPrint('⚠️ 已经在恢复播放中，跳过重复调用');
       return;
     }
-    
+
+    // ✅ 用户主动暂停：清除恢复请求，不自动续播
+    if (_userManuallyPaused) {
+      debugPrint('⏸️ 用户已主动暂停，跳过自动恢复');
+      _needResumeOnReconnect = false;
+      _playbackPositionBeforeDisconnect = null;
+      return;
+    }
+
     // ✅ 检查是否需要恢复
     if (!_needResumeOnReconnect) {
       debugPrint('⚠️ 没有待处理的恢复请求，跳过');
@@ -393,6 +446,20 @@ class AppProvider extends ChangeNotifier {
       debugPrint('⚠️ 没有正在播放的文件，跳过恢复');
       _needResumeOnReconnect = false;
       return;
+    }
+
+    // ✅ 当前仍在真实推进时才跳过（playing 标志为 true 但位置卡住，说明数据源已断流）
+    if (_isPlaying && _audioPlayerService.isPlaying) {
+      final posBefore = _audioPlayerService.currentPosition;
+      await Future.delayed(const Duration(milliseconds: 800));
+      final posAfter = _audioPlayerService.currentPosition;
+      if (posAfter > posBefore) {
+        debugPrint('ℹ️ 当前播放位置仍在推进（$posBefore → $posAfter），清除恢复标志');
+        _needResumeOnReconnect = false;
+        _playbackPositionBeforeDisconnect = null;
+        return;
+      }
+      debugPrint('⚠️ 播放位置卡在 $posAfter（播放标志仍为 true），判定为断流，重建数据源');
     }
     
     // ✅ 设置恢复进行中标志
@@ -415,11 +482,14 @@ class AppProvider extends ChangeNotifier {
       if (success) {
         _needResumeOnReconnect = false;
         _playbackPositionBeforeDisconnect = null;
+        _resumeRetryCount = 0;
+        _resumeRetryTimer?.cancel();
         _updateMediaSessionPlaybackState(isPlaying: true);
         debugPrint('✅ 恢复播放成功');
       } else {
         _updateMediaSessionPlaybackState(isPlaying: false);
-        debugPrint('❌ 恢复播放失败，保留断点等待下次尝试');
+        debugPrint('❌ 恢复播放失败，保留断点并稍后重试');
+        _scheduleResumeRetry();
       }
     } catch (e) {
       debugPrint('❌ 恢复播放失败: $e');
@@ -433,12 +503,123 @@ class AppProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// ✅ 自动续播失败后的有限次重试
+  ///
+  /// 网络刚恢复时 SSH 隧道往往还不稳定，一次重建失败不代表无法恢复；
+  /// 这里按递增间隔重试，成功或超过上限后停止，避免无限循环。
+  void _scheduleResumeRetry() {
+    if (_resumeRetryTimer?.isActive == true) return;
+    if (_resumeRetryCount >= 5) {
+      debugPrint('⚠️ 自动续播重试已达上限（$_resumeRetryCount 次），停止重试');
+      return;
+    }
+    _resumeRetryCount++;
+    final delay = Duration(seconds: 5 * _resumeRetryCount);
+    debugPrint('⏰ 将在 ${delay.inSeconds}s 后重试自动续播（第 $_resumeRetryCount 次）');
+    _resumeRetryTimer = Timer(delay, () {
+      if (!_needResumeOnReconnect || _userManuallyPaused) return;
+      unawaited(_resumePlaybackAfterReconnect());
+    });
+  }
+
+  /// ✅ 系统音频打断（来电、其他应用抢占焦点）结束后自动续播
+  ///
+  /// 触发来源：audio_session 中断结束事件；若 Kotlin 侧持有焦点，
+  /// 则由原生 AUDIOFOCUS_GAIN 通过 MethodChannel 触发 handleSystemFocusGained。
+  /// 用户主动暂停时不续播；恢复失败（如同时断网）则保留断点，
+  /// 等网络/SSH 恢复后由重连链路继续。
+  Future<void> _handleInterruptionEnded() async {
+    if (!_systemInterrupted) {
+      debugPrint('ℹ️ 本次暂停不是系统打断，忽略打断结束事件');
+      return;
+    }
+    if (_userManuallyPaused) {
+      debugPrint('⏸️ 用户已主动暂停，中断结束不自动续播');
+      _systemInterrupted = false;
+      return;
+    }
+    final file = _currentPlayingFile;
+    if (file == null) {
+      debugPrint('ℹ️ 没有正在播放的文件，中断结束不续播');
+      _systemInterrupted = false;
+      return;
+    }
+    if (_isPlaying || _audioPlayerService.isPlaying) {
+      debugPrint('ℹ️ 中断结束后已在播放，跳过自动续播');
+      _systemInterrupted = false;
+      return;
+    }
+    if (_isResuming || _autoResumePending) {
+      debugPrint('ℹ️ 自动续播已在执行中，忽略重复请求');
+      return;
+    }
+
+    // 从记录到执行只处理一次
+    _systemInterrupted = false;
+    _autoResumePending = true;
+    try {
+      debugPrint('🎧 音频打断结束，准备自动续播: ${file.name}');
+      // 给系统释放音频焦点留出时间
+      await Future.delayed(const Duration(seconds: 2));
+
+      if (_userManuallyPaused ||
+          _currentPlayingFile?.path != file.path ||
+          _isPlaying ||
+          _audioPlayerService.isPlaying) {
+        debugPrint('ℹ️ 自动续播前置条件已变化，取消本次续播');
+        return;
+      }
+
+      final playerPosition = _audioPlayerService.currentPosition;
+      final restorePosition =
+          playerPosition > Duration.zero ? playerPosition : _position;
+      if (restorePosition > Duration.zero) {
+        _playbackPositionBeforeDisconnect = restorePosition;
+      }
+
+      await _resumePlayback();
+
+      if (_isPlaying) {
+        _needResumeOnReconnect = false;
+        _playbackPositionBeforeDisconnect = null;
+        _resumeRetryCount = 0;
+        _resumeRetryTimer?.cancel();
+        debugPrint('✅ 打断结束自动续播成功');
+      } else if (!_isLocalMode) {
+        _needResumeOnReconnect = true;
+        debugPrint('⚠️ 自动续播未成功（SSH/网络可能不可用），保留断点稍后重试');
+        _scheduleResumeRetry();
+      }
+    } catch (e, stackTrace) {
+      debugPrint('❌ 自动续播失败: $e');
+      debugPrint('📚 堆栈: $stackTrace');
+    } finally {
+      _autoResumePending = false;
+    }
+  }
+
+  /// ✅ 公开入口：原生层检测到音频焦点恢复时调用
+  Future<void> handleSystemFocusGained() async {
+    debugPrint('🎯 原生层通知：音频焦点已恢复');
+    await _handleInterruptionEnded();
+  }
+
   /// 停止播放
   Future<void> stopPlayback() async {
     debugPrint('🛑 开始停止播放...');
     
-    await _audioPlayerService.stop();
-    await _streamingService.stop();
+    // ✅ 分开 try：任一资源停止失败都不能阻断后续清理，
+    // 否则会留下“半停止”状态（例如服务停了但 UI 还显示播放中）
+    try {
+      await _audioPlayerService.stop();
+    } catch (e) {
+      debugPrint('⚠️ 停止播放器异常（可忽略）: $e');
+    }
+    try {
+      await _streamingService.stop();
+    } catch (e) {
+      debugPrint('⚠️ 停止流式服务异常（可忽略）: $e');
+    }
     
     _isPlaying = false;
     _currentPlayingFile = null;
@@ -447,6 +628,7 @@ class AppProvider extends ChangeNotifier {
     
     // ✅ 关键修复：停止播放时清除所有恢复标志
     _userManuallyPaused = false;
+    _systemInterrupted = false;
     _needResumeOnReconnect = false;
     _playbackPositionBeforeDisconnect = null;
     debugPrint('🛑 停止播放，清除所有恢复标志');
@@ -457,6 +639,8 @@ class AppProvider extends ChangeNotifier {
     // ✅ 关键修复：停止后台前台服务，防止杀掉app后继续播放
     try {
       await BackgroundService.stop();
+      // ✅ 服务已停止，下次播放需要重新启动
+      _foregroundServiceStarted = false;
       debugPrint('🛑 后台服务已停止');
     } catch (e) {
       debugPrint('⚠️ 停止后台服务失败: $e');
@@ -467,6 +651,17 @@ class AppProvider extends ChangeNotifier {
   }
 
   void _setupAudioPlayerListeners() {
+    // ✅ 系统音频打断开始 → 记录本次暂停来自系统（只有此时才允许自动续播）
+    _audioPlayerService.onInterruptionBegan = () {
+      _systemInterrupted = true;
+      debugPrint('🎧 已记录系统打断标记，等待打断结束后自动续播');
+    };
+
+    // ✅ 系统音频打断结束 → 自动续播（来电结束后无需手动按播放键）
+    _audioPlayerService.onInterruptionEnded = () {
+      unawaited(_handleInterruptionEnded());
+    };
+
     _audioPlayerService.playbackStateStream.listen((state) {
       // ✅ 关键修复：根据实际播放器状态同步 _isPlaying
       // 但要避免与用户操作产生竞争，只在以下情况更新：
@@ -504,8 +699,6 @@ class AppProvider extends ChangeNotifier {
         debugPrint('📊 播放器状态（保持_isPlaying不变）: $state, isPlaying: $_isPlaying');
       }
       
-      _lastPositionForStateCheck = _audioPlayerService.currentPosition;
-      
       // ✅ 更新 MediaSession 播放状态
       _updateMediaSessionPlaybackState(isPlaying: _isPlaying);
       
@@ -516,9 +709,15 @@ class AppProvider extends ChangeNotifier {
     _audioPlayerService.positionStream.listen((position) {
       _position = position;
       
-      // ✅ 定期更新 MediaSession 位置（每秒更新一次，避免频繁调用）
-      if (_isPlaying && position.inSeconds % 1 == 0) {
-        _updateMediaSessionPosition();
+      // ✅ 按时间节流上报（原来的 position.inSeconds % 1 == 0 恒为真，
+      // 等于每 200ms 就推一次，蓝牙/车机会一直重绘进度条）
+      if (_isPlaying) {
+        final now = DateTime.now();
+        if (now.difference(_lastMediaSessionPositionPush) >=
+            const Duration(seconds: 1)) {
+          _lastMediaSessionPositionPush = now;
+          _updateMediaSessionPosition();
+        }
       }
       
       notifyListeners();
@@ -526,6 +725,10 @@ class AppProvider extends ChangeNotifier {
 
     _audioPlayerService.durationStream.listen((duration) {
       _duration = duration;
+      // ✅ 流式播放的总时长要等解析文件头/Content-Length 后才知道，
+      // 开始播放时推的是上一曲的时长，这里在拿到真实时长后补发，
+      // 否则蓝牙/车机会一直显示错误的曲目时长
+      _refreshMediaSessionMetadataIfNeeded();
       notifyListeners();
     });
 
@@ -541,7 +744,7 @@ class AppProvider extends ChangeNotifier {
     });
 
     _timerService.timerCompleteStream.listen((type) {
-      _onTimerComplete(type);
+      unawaited(_onTimerComplete(type));
     });
     
     _audioPlayerService.completeStream.listen((_) {
@@ -550,13 +753,33 @@ class AppProvider extends ChangeNotifier {
   }
 
   void _onFileComplete() {
+    // 播放自然结束：清除可能残留的断网/打断恢复标志，避免之后被误触发
+    _needResumeOnReconnect = false;
+    _systemInterrupted = false;
+    _playbackPositionBeforeDisconnect = null;
     _timerService.incrementPlayedFiles();
     playNextInPlaylist();
   }
 
-  void _onTimerComplete(TimerType type) {
-    _audioPlayerService.stop();
+  Future<void> _onTimerComplete(TimerType type) async {
+    debugPrint('⏰ 定时结束（$type），停止播放并清理状态');
+    // ✅ 关键修复：旧实现只发 stop() 不 await，且不清当前曲目/MediaSession，
+    // 定时结束后会残留“正在播放”的系统通知与幽灵播放器状态。
+    try {
+      await _audioPlayerService.stop();
+      await _streamingService.stop();
+    } catch (e) {
+      debugPrint('⚠️ 定时停止播放异常（可忽略）: $e');
+    }
+    _stopPrecaching();
     _isPlaying = false;
+    _currentPlayingFile = null;
+    _isPlayingFromCache = false;
+    // 定时结束不应在下次启动时被当成“断网待恢复”
+    _needResumeOnReconnect = false;
+    _systemInterrupted = false;
+    _playbackPositionBeforeDisconnect = null;
+    _updateMediaSessionPlaybackState(isPlaying: false);
     notifyListeners();
   }
 
@@ -662,7 +885,12 @@ class AppProvider extends ChangeNotifier {
     // ✅ 关键修复：先检查SSH是否已经连接
     final wasConnected = _sshService.isConnected;
     if (wasConnected) {
-      debugPrint('ℹ️ SSH已连接，无需重连和恢复播放');
+      debugPrint('ℹ️ SSH已连接，无需重连');
+      // 仍有待恢复的播放请求时，直接执行自动续播
+      if (_needResumeOnReconnect) {
+        debugPrint('🔄 仍有待恢复的播放请求，执行自动续播');
+        await _resumePlaybackAfterReconnect();
+      }
       return;
     }
     
@@ -784,40 +1012,26 @@ class AppProvider extends ChangeNotifier {
   /// ✅ 新增：强制刷新当前目录（用于Tab切换时）
   Future<void> forceRefreshCurrentDirectory() async {
     debugPrint('🔄 强制刷新当前目录: $_currentPath (本地模式: $_isLocalMode, SSH连接: $_isSSHConnected)');
-    
-    // ✅ 关键修复：如果loading状态异常卡住，无论文件列表是否为空，都强制重置
-    if (_isLoading) {
-      debugPrint('⚠️ 检测到异常的loading状态，强制重置');
-      _isLoading = false;
-      notifyListeners();
-    }
-    
+
     // 增加刷新计数器，触发UI重新构建
     _refreshCounter++;
-    
-    // 如果文件列表为空，主动加载目录
-    if (_currentFiles.isEmpty) {
-      debugPrint('📂 文件列表为空，重新加载目录');
-      await _loadCurrentDirectory();
-    } else {
-      debugPrint('✅ 文件列表已有数据，仅通知UI刷新');
-      notifyListeners();
-    }
+
+    // ✅ 真正重新加载目录（不再先无条件 resetLoading，避免打断正常加载）
+    await _loadCurrentDirectory();
   }
 
   // 文件浏览
   Future<void> _loadCurrentDirectory() async {
-    // ✅ 关键修复：如果已经在加载中，避免重复加载
-    if (_isLoading) {
-      debugPrint('⚠️ 目录正在加载中，跳过重复请求');
-      return;
-    }
-    
     // 如果是本地模式，不需要 SSH 连接
     if (!_isLocalMode && !_isSSHConnected) {
       debugPrint('⚠️ 未连接任何模式（本地/SSH），无法加载目录');
       return;
     }
+
+    // ✅ 关键修复：用“加载令牌”替代“isLoading 就跳过”。
+    // 旧实现下 navigateTo 已经改了路径，却因正在加载被直接丢弃，
+    // 造成路径显示与文件列表不一致；现在并发加载只保留最新一轮结果。
+    final token = ++_loadToken;
 
     try {
       _isLoading = true;
@@ -860,6 +1074,7 @@ class AppProvider extends ChangeNotifier {
           
           // 列出所有文件和文件夹
           final entities = await directory.list().toList();
+          if (token != _loadToken) return; // 已有更新的加载请求，丢弃本轮结果
           debugPrint('📊 找到 ${entities.length} 个项目');
           
           _currentFiles = entities.map((entity) {
@@ -912,7 +1127,8 @@ class AppProvider extends ChangeNotifier {
         await Future.delayed(Duration.zero);
         
         final sshFiles = await _sshService.listDirectory(_currentPath);
-        
+        if (token != _loadToken) return; // 已有更新的加载请求，丢弃本轮结果
+
         // ✅ 关键修复：将SSH获取的文件标记为远程文件
         _currentFiles = sshFiles.map((file) => MediaFile(
           path: file.path,
@@ -940,9 +1156,12 @@ class AppProvider extends ChangeNotifier {
       debugPrint('❌ 加载目录失败: $e');
       _currentFiles = [];
     } finally {
-      _isLoading = false;
-      notifyListeners();
-      debugPrint('🏁 目录加载流程结束，isLoading=false');
+      // ✅ 只有最新一轮加载才能结束 loading 状态，避免过期请求提前置空
+      if (token == _loadToken) {
+        _isLoading = false;
+        notifyListeners();
+        debugPrint('🏁 目录加载流程结束，isLoading=false');
+      }
     }
   }
 
@@ -1007,6 +1226,12 @@ class AppProvider extends ChangeNotifier {
     try {
       _isLoading = true;
       _currentPlayingFile = file;
+      // ✅ 新曲目：先清零位置/时长，避免蓝牙/车机沿用上一曲的进度与总长
+      // （真实时长要等 just_audio 解析完文件头后通过 durationStream 补发）
+      _position = Duration.zero;
+      _duration = Duration.zero;
+      _lastReportedMetadataDurationMs = 0;
+      _lastMediaSessionPositionPush = DateTime.fromMillisecondsSinceEpoch(0);
       notifyListeners();
 
       // ✅ 更新 MediaSession 元数据（蓝牙设备显示曲目名称）
@@ -1247,6 +1472,8 @@ class AppProvider extends ChangeNotifier {
         await _saveCurrentPlaybackPosition();
 
         _userManuallyPaused = true;
+        _needResumeOnReconnect = false;
+        _systemInterrupted = false;
         debugPrint('⏸️ 用户主动暂停，_isPlaying = false, _userManuallyPaused = true');
 
         await _audioPlayerService.pause();
@@ -1260,6 +1487,7 @@ class AppProvider extends ChangeNotifier {
 
       // ✅ 关键修复：用户主动播放前，先清除暂停标志
       _userManuallyPaused = false;
+      _systemInterrupted = false;
       debugPrint('▶️ 用户准备播放，已清除 _userManuallyPaused 标志');
 
       await _resumePlayback();
@@ -1424,8 +1652,8 @@ class AppProvider extends ChangeNotifier {
 
       // 2. 等待播放器解析出时长（说明数据源已就绪）
       var waited = 0;
-      const checkInterval = 200;
-      const maxWait = 15000;
+      const checkInterval = 100;
+      const maxWait = 8000;
       while (waited < maxWait) {
         if (_audioPlayerService.duration > Duration.zero) break;
         await Future.delayed(const Duration(milliseconds: checkInterval));
@@ -1457,12 +1685,22 @@ class AppProvider extends ChangeNotifier {
   Future<void> seekTo(Duration position) async {
     await _audioPlayerService.seek(position);
     _position = position;
+    // ✅ 拖动后立即回推播放状态，否则蓝牙/车机的进度条会回弹
+    _updateMediaSessionPlaybackState(isPlaying: _isPlaying);
     notifyListeners();
   }
 
+  /// ✅ 车机 / 通知栏拖动手柄回调（位置单位：毫秒）
+  Future<void> seekFromControl(int positionMs) async {
+    debugPrint('⏩ [媒体控制] 拖动到 ${positionMs}ms');
+    await seekTo(Duration(milliseconds: positionMs));
+  }
+
   /// ✅ 系统强制暂停（不设置用户主动暂停标志）
-  /// 用于音频焦点丢失、电话等场景
-  Future<void> pauseBySystem() async {
+  ///
+  /// [allowAutoResume] 为 true 时（来电、焦点暂时丢失）打断结束后自动续播；
+  /// 为 false 时（其他应用永久抢走焦点）保持暂停，避免与其他应用争抢音频输出。
+  Future<void> pauseBySystem({bool allowAutoResume = true}) async {
     try {
       final actuallyPlaying =
           _isPlaying || _audioPlayerService.isPlaying;
@@ -1471,11 +1709,12 @@ class AppProvider extends ChangeNotifier {
         return;
       }
 
-      // 记录被打断时的位置，便于用户恢复时续播
+      // 记录被打断时的位置，便于恢复时续播
       _position = _audioPlayerService.currentPosition;
       await _audioPlayerService.pause();
       _isPlaying = false;
-      debugPrint('⏸️ 系统强制暂停（来电/音频焦点丢失），位置: $_position, '
+      _systemInterrupted = allowAutoResume;
+      debugPrint('⏸️ 系统强制暂停（allowAutoResume=$allowAutoResume），位置: $_position, '
           '_userManuallyPaused 保持不变($_userManuallyPaused)');
 
       _updateMediaSessionPlaybackState(isPlaying: false);
@@ -1496,6 +1735,11 @@ class AppProvider extends ChangeNotifier {
   // 播放列表管理
   Future<void> addToPlaylist(MediaFile file) async {
     if (!file.isMedia) return;
+    // ✅ 去重：同一路径重复加入会让“下一首”重复播同一文件
+    if (_playlist.any((item) => item.path == file.path)) {
+      debugPrint('ℹ️ 已在播放列表中，忽略重复添加: ${file.path}');
+      return;
+    }
     _playlist.add(file);
     notifyListeners();
   }
@@ -1639,6 +1883,16 @@ class AppProvider extends ChangeNotifier {
     _currentIndex = 0;
     _shuffleIndices.clear(); // ✅ 清空随机索引
     _stopPrecaching();
+
+    // ✅ 关键修复：清空列表时若正在播放，必须同时停止播放并清理当前曲目，
+    // 否则会出现“列表为空却仍在播放 / 点下一首无效”的幽灵状态。
+    if (_isPlaying || _currentPlayingFile != null) {
+      _isPlaying = false;
+      _currentPlayingFile = null;
+      _isPlayingFromCache = false;
+      unawaited(stopPlayback());
+    }
+
     notifyListeners();
   }
 
@@ -1738,13 +1992,27 @@ class AppProvider extends ChangeNotifier {
   }
 
   void removeFromPlaylist(int index) {
-    if (index >= 0 && index < _playlist.length) {
-      _playlist.removeAt(index);
-      if (_currentIndex >= _playlist.length) {
+    if (index < 0 || index >= _playlist.length) return;
+
+    _playlist.removeAt(index);
+
+    // ✅ 关键修复：删除当前曲之前的项时同步左移索引，
+    // 否则 _currentIndex 会指向错误的曲目（下一首/上一首错位）
+    if (index < _currentIndex) {
+      _currentIndex--;
+    } else if (index == _currentIndex) {
+      if (_playlist.isEmpty) {
+        _currentIndex = 0;
+        _currentPlayingFile = null;
+        _isPlaying = false;
+        unawaited(stopPlayback());
+      } else if (_currentIndex >= _playlist.length) {
+        // 删除的是最后一首：索引落到新的末位，当前曲继续播完
         _currentIndex = _playlist.length - 1;
       }
-      notifyListeners();
     }
+
+    notifyListeners();
   }
 
   /// 重排播放列表（拖拽排序）
@@ -1857,7 +2125,9 @@ class AppProvider extends ChangeNotifier {
       debugPrint('⚠️ 扫描临时目录失败: $e');
     }
     
-    // 3. ✅ 新增：扫描应用缓存目录（getCacheDirectory）
+    // 3. ✅ 扫描应用缓存目录（递归），只清理音频/临时文件。
+    // 旧实现删除 cacheDir 下所有文件，会连带清掉其它插件（通知图片、
+    // HTTP 缓存等）的数据，属于过度清理。
     try {
       final cacheDir = await getApplicationCacheDirectory();
       debugPrint('📁 扫描应用缓存目录: ${cacheDir.path}');
@@ -1866,16 +2136,27 @@ class AppProvider extends ChangeNotifier {
         final entities = await cacheDir.list(recursive: true).toList();
         
         for (final entity in entities) {
-          if (entity is File) {
-            try {
-              final fileSize = await entity.length();
-              totalSize += fileSize;
-              await entity.delete();
-              deletedCount++;
-              debugPrint('  📄 删除缓存目录文件: ${entity.path} (${_formatFileSize(fileSize)})');
-            } catch (e) {
-              debugPrint('⚠️ 删除缓存目录文件失败: $e');
-            }
+          if (entity is! File) continue;
+          final fileName = entity.uri.pathSegments.last;
+          final isAudioOrTemp = fileName.startsWith('temp_') ||
+              fileName.startsWith('cache_') ||
+              fileName.endsWith('.tmp') ||
+              fileName.endsWith('.mp3') ||
+              fileName.endsWith('.mp4') ||
+              fileName.endsWith('.wav') ||
+              fileName.endsWith('.flac') ||
+              fileName.endsWith('.aac') ||
+              fileName.endsWith('.m4a');
+          if (!isAudioOrTemp) continue;
+          
+          try {
+            final fileSize = await entity.length();
+            totalSize += fileSize;
+            await entity.delete();
+            deletedCount++;
+            debugPrint('  📄 删除缓存目录文件: ${entity.path} (${_formatFileSize(fileSize)})');
+          } catch (e) {
+            debugPrint('⚠️ 删除缓存目录文件失败: $e');
           }
         }
       }
@@ -2428,6 +2709,7 @@ class AppProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _resumeRetryTimer?.cancel();
     _cacheService.cancelAll();
     _networkMonitor.dispose();
     _sshService.dispose();
@@ -2533,16 +2815,23 @@ class AppProvider extends ChangeNotifier {
 
   /// ✅ 确保前台服务已启动（首次播放时调用）
   Future<void> _ensureForegroundServiceStarted() async {
+    // ✅ 前台服务只需启动一次。旧实现每次 playMedia 都 start + 等 800ms，
+    // 直接拖慢每次切歌/播放的响应。
+    if (_foregroundServiceStarted) return;
+
     try {
-      debugPrint('🔧 检查前台服务状态...');
+      debugPrint('🔧 首次启动前台服务...');
       await BackgroundService.start();
+      _foregroundServiceStarted = true;
       
-      // ✅ 关键修复：等待服务完全启动并注册到系统
+      // ✅ 仅首次等待服务完全启动并注册到系统
       // 这样可以确保即使立即杀死应用，onTaskRemoved也会被调用
-      await Future.delayed(const Duration(milliseconds: 800));
+      await Future.delayed(const Duration(milliseconds: 300));
       
-      debugPrint('✅ 前台服务已完全启动，MediaSession已初始化');
+      debugPrint('✅ 前台服务已启动，MediaSession已初始化');
     } catch (e) {
+      // ✅ 失败后允许下次重试
+      _foregroundServiceStarted = false;
       debugPrint('⚠️ 启动前台服务失败（可忽略）: $e');
       // 即使启动失败也继续，可能是服务已经运行或其他原因
     }
@@ -2550,29 +2839,55 @@ class AppProvider extends ChangeNotifier {
 
   /// ✅ 更新 MediaSession 元数据（用于蓝牙设备显示曲目信息）
   void _updateMediaSessionMetadata(MediaFile file) {
+    // 提取文件名作为标题（不含扩展名）
+    final title = file.name.contains('.')
+        ? file.name.substring(0, file.name.lastIndexOf('.'))
+        : file.name;
+    _pushMediaSessionMetadata(title, _duration);
+  }
+
+  /// ✅ 曲目时长解析完成后补发元数据
+  ///
+  /// 流式播放时 just_audio 要拿到文件头/Content-Length 才能算出总时长，
+  /// 而开始播放那一刻推送的是上一曲的时长（或 0）。若不再补发，
+  /// 蓝牙/车机会一直显示错误的曲目总长。
+  void _refreshMediaSessionMetadataIfNeeded() {
+    final title = _lastReportedMetadataTitle;
+    if (title == null) return; // 还没推送过元数据
+    final durationMs = _duration.inMilliseconds;
+    if (durationMs <= 0) return; // 时长未知，等下一次
+    if (durationMs == _lastReportedMetadataDurationMs) return;
+    debugPrint('🎼 曲目时长已解析: $durationMs ms，补发 MediaSession 元数据');
+    _pushMediaSessionMetadata(title, _duration);
+  }
+
+  /// 统一入口：推送曲目标题 + 时长到 MediaSession
+  void _pushMediaSessionMetadata(String title, Duration duration) {
+    final durationMs = duration.inMilliseconds;
+    _lastReportedMetadataTitle = title;
+    _lastReportedMetadataDurationMs = durationMs;
     try {
-      // 提取文件名作为标题（不含扩展名）
-      final title = file.name.contains('.') 
-          ? file.name.substring(0, file.name.lastIndexOf('.'))
-          : file.name;
-      
-      // 获取时长（毫秒）
-      final durationMs = _duration.inMilliseconds;
-      
-      // 异步更新，不阻塞主流程
       MediaSessionService.updateMediaMetadata(
         title: title,
         artist: 'SSH Player', // 可以后续从文件元数据中读取
         album: null,
         duration: durationMs,
       ).then((_) {
-        debugPrint('📻 MediaSession 元数据已更新: $title');
+        debugPrint('📻 MediaSession 元数据已更新: $title, 时长=${durationMs}ms');
       }).catchError((e) {
         debugPrint('⚠️ 更新 MediaSession 元数据失败: $e');
       });
     } catch (e) {
       debugPrint('⚠️ 更新 MediaSession 元数据异常: $e');
     }
+  }
+
+  /// ✅ 当前实际播放位置（播放器优先，回退到 UI 记录）
+  int _resolveMediaSessionPositionMs() {
+    final playerPosition = _audioPlayerService.currentPosition;
+    final position =
+        playerPosition > Duration.zero ? playerPosition : _position;
+    return position.inMilliseconds;
   }
 
   /// ✅ 更新 MediaSession 播放状态
@@ -2582,7 +2897,9 @@ class AppProvider extends ChangeNotifier {
           ? MediaSessionService.STATE_PLAYING 
           : MediaSessionService.STATE_PAUSED;
       
-      final positionMs = _position.inMilliseconds;
+      // ✅ 用播放器真实位置，避免 UI 记录滞后导致车机进度跳变
+      final positionMs = _resolveMediaSessionPositionMs();
+      _lastMediaSessionPositionPush = DateTime.now();
       
       // 异步更新，不阻塞主流程
       MediaSessionService.updatePlaybackState(
@@ -2590,7 +2907,7 @@ class AppProvider extends ChangeNotifier {
         position: positionMs,
         speed: 1.0,
       ).then((_) {
-        debugPrint('📻 MediaSession 播放状态已更新: ${isPlaying ? "播放中" : "暂停"}');
+        debugPrint('📻 MediaSession 播放状态已更新: ${isPlaying ? "播放中" : "暂停"}, 位置=${positionMs}ms');
       }).catchError((e) {
         debugPrint('⚠️ 更新 MediaSession 播放状态失败: $e');
       });
@@ -2606,7 +2923,7 @@ class AppProvider extends ChangeNotifier {
           ? MediaSessionService.STATE_PLAYING 
           : MediaSessionService.STATE_PAUSED;
       
-      final positionMs = _position.inMilliseconds;
+      final positionMs = _resolveMediaSessionPositionMs();
       
       // 异步更新，不阻塞主流程
       MediaSessionService.updatePlaybackState(

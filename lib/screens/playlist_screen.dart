@@ -401,7 +401,8 @@ class _CurrentPlaylistTab extends StatefulWidget {
 
 class _CurrentPlaylistTabState extends State<_CurrentPlaylistTab> {
   final ScrollController _scrollController = ScrollController();
-  final Map<int, GlobalKey> _itemKeys = {};
+  // ✅ 以文件路径作为 key，避免拖拽重排后 index 与行错位
+  final Map<String, GlobalKey> _itemKeys = {};
 
   @override
   void dispose() {
@@ -415,7 +416,9 @@ class _CurrentPlaylistTabState extends State<_CurrentPlaylistTab> {
     if (provider.currentIndex >= 0 && provider.currentIndex < provider.playlist.length) {
       // 延迟一帧确保widget已渲染
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        final key = _getItemKey(provider.currentIndex);
+        final index = provider.currentIndex;
+        if (index < 0 || index >= provider.playlist.length) return;
+        final key = _getItemKey(provider.playlist[index].path);
         print('📜 GlobalKey currentContext: ${key.currentContext}');
         
         if (key.currentContext != null) {
@@ -477,11 +480,8 @@ class _CurrentPlaylistTabState extends State<_CurrentPlaylistTab> {
     }
   }
 
-  GlobalKey _getItemKey(int index) {
-    if (!_itemKeys.containsKey(index)) {
-      _itemKeys[index] = GlobalKey();
-    }
-    return _itemKeys[index]!;
+  GlobalKey _getItemKey(String path) {
+    return _itemKeys.putIfAbsent(path, () => GlobalKey());
   }
 
   @override
@@ -576,7 +576,7 @@ class _CurrentPlaylistTabState extends State<_CurrentPlaylistTab> {
                     final isPlaying = index == provider.currentIndex;
 
                     return SizedBox(
-                      key: _getItemKey(index),
+                      key: _getItemKey(file.path),
                       height: 72, // 固定高度,确保计算准确
                       child: ListTile(
                         onTap: () {
