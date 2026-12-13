@@ -1,8 +1,14 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/app_provider.dart';
+import '../services/playlist_transfer_service.dart';
 import '../widgets/bottom_player_bar.dart';
 import '../widgets/file_list_item.dart';
+import '../widgets/playlist_transfer_sheet.dart';
 import 'ssh_config_screen.dart';
 import 'playlist_screen.dart';
 
@@ -522,6 +528,14 @@ class SettingsScreen extends StatelessWidget {
             },
           ),
           const Divider(),
+          ListTile(
+            leading: const Icon(Icons.import_export),
+            title: const Text('备份与恢复'),
+            subtitle: const Text('导出 / 导入播放列表与 SSH 服务器配置'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _showPlaylistTransferSheet(context),
+          ),
+          const Divider(),
           Consumer<AppProvider>(
             builder: (context, provider, child) {
               return FutureBuilder<int>(
@@ -549,11 +563,294 @@ class SettingsScreen extends StatelessWidget {
           const ListTile(
             leading: Icon(Icons.info),
             title: Text('关于'),
-            subtitle: Text('SSH Player for Russ v1.3.3'),
+            subtitle: Text('SSH Player for Russ v1.3.4'),
           ),
         ],
       ),
     );
+  }
+
+  // ========== 播放列表导入 / 导出 ==========
+
+  Future<void> _showPlaylistTransferSheet(BuildContext context) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (_) => const PlaylistTransferSheet(),
+    );
+    if (!context.mounted || action == null) return;
+
+    if (action == 'export') {
+      await _exportPlaylists(context);
+    } else if (action == 'import') {
+      await _importPlaylists(context);
+    }
+  }
+
+  Future<void> _exportPlaylists(BuildContext context) async {
+    final provider = context.read<AppProvider>();
+    final messenger = ScaffoldMessenger.of(context);
+
+    try {
+      final data = await provider.playlistTransferService.buildExport();
+      if (data.isEmpty) {
+        messenger.showSnackBar(const SnackBar(
+          content: Text('还没有可导出的播放列表或 SSH 服务器'),
+        ));
+        return;
+      }
+
+      final uri = await FilePicker.saveFile(
+        dialogTitle: '保存播放列表备份',
+        fileName: provider.playlistTransferService.buildFileName(),
+        bytes: Uint8List.fromList(utf8.encode(data.json)),
+        mimeType: 'application/json',
+      );
+
+      if (uri == null) {
+        messenger.showSnackBar(const SnackBar(content: Text('已取消导出')));
+        return;
+      }
+
+      debugPrint('📤 备份已导出: $uri');
+      final parts = <String>[];
+      if (data.playlistCount > 0) {
+        parts.add('${data.playlistCount} 个列表（${data.itemCount} 首曲目）');
+      }
+      if (data.sshConfigCount > 0) {
+        parts.add('${data.sshConfigCount} 台 SSH 服务器');
+      }
+      messenger.showSnackBar(SnackBar(
+        content: Text('✅ 已导出 ${parts.join('、')}（含明文密码，请妥善保管）'),
+        backgroundColor: Colors.green,
+        duration: const Duration(seconds: 4),
+      ));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('导出失败：$e'),
+        backgroundColor: Colors.red,
+        duration: const Duration(seconds: 6),
+      ));
+    }
+  }
+
+  Future<void> _importPlaylists(BuildContext context) async {
+    final provider = context.read<AppProvider>();
+    final messenger = ScaffoldMessenger.of(context);
+
+    PlatformFile? file;
+    try {
+      // 不用 FileType.custom + ['json']：部分文件管理器不认识 application/json
+      // 会把备份文件置灰，交由内容解析做格式校验更可靠
+      file = await FilePicker.pickFile(
+        dialogTitle: '选择播放列表备份（.json）',
+      );
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('无法打开文件选择器：$e'),
+        backgroundColor: Colors.red,
+      ));
+      return;
+    }
+    if (file == null) return;
+
+    final length = await file.length();
+    if (length != null && length > PlaylistTransferService.maxImportBytes) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('文件超过 5 MB，可能不是播放列表备份'),
+      ));
+      return;
+    }
+
+    String raw;
+    try {
+      raw = utf8.decode(await file.readAsBytes());
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('读取文件失败：$e'),
+        backgroundColor: Colors.red,
+      ));
+      return;
+    }
+
+    PlaylistFilePreview preview;
+    try {
+      preview = provider.playlistTransferService.preview(raw);
+    } on FormatException catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('无法解析文件：${e.message}'),
+        backgroundColor: Colors.red,
+        duration: const Duration(seconds: 6),
+      ));
+      return;
+    }
+
+    if (!context.mounted) return;
+    final confirmed = await _confirmImport(context, file.name, preview);
+    if (confirmed != true || !context.mounted) return;
+
+    BuildContext? loadingContext;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        loadingContext = dialogContext;
+        return const AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 20),
+              Text('正在导入播放列表...'),
+            ],
+          ),
+        );
+      },
+    );
+
+    try {
+      // 等对话框真正挂载后再开始写库，避免导入太快导致 loading 框无法关闭
+      await WidgetsBinding.instance.endOfFrame;
+      final result = await provider.importPlaylistsFromJson(raw);
+      if (loadingContext != null && loadingContext!.mounted) {
+        Navigator.pop(loadingContext!);
+      }
+      if (!context.mounted) return;
+      _showImportResult(context, result);
+    } catch (e) {
+      if (loadingContext != null && loadingContext!.mounted) {
+        Navigator.pop(loadingContext!);
+      }
+      messenger.showSnackBar(SnackBar(
+        content: Text('导入失败：$e'),
+        backgroundColor: Colors.red,
+        duration: const Duration(seconds: 6),
+      ));
+    }
+  }
+
+  Future<bool?> _confirmImport(
+    BuildContext context,
+    String fileName,
+    PlaylistFilePreview preview,
+  ) {
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('确认导入'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '文件：$fileName',
+              style: const TextStyle(fontSize: 13),
+              overflow: TextOverflow.ellipsis,
+            ),
+            if (preview.playlistCount > 0) ...[
+              const SizedBox(height: 8),
+              Text('包含 ${preview.playlistCount} 个播放列表，共 ${preview.itemCount} 首曲目'),
+            ],
+            if (preview.sshConfigCount > 0) ...[
+              const SizedBox(height: 6),
+              Text('包含 ${preview.sshConfigCount} 台 SSH 服务器：${_summarizeNames(preview.sshConfigNames)}'),
+            ],
+            if (preview.skippedItems > 0) ...[
+              const SizedBox(height: 6),
+              Text(
+                '将忽略 ${preview.skippedItems} 条无效曲目',
+                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            ],
+            const SizedBox(height: 12),
+            const Text(
+              '已存在的服务器会跳过（不覆盖本机密码）；同名列表自动添加"(导入)"后缀。',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('导入'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showImportResult(BuildContext context, PlaylistImportResult result) {
+    final names = result.importedNames;
+    final summary = names.length > 3
+        ? '${names.take(3).join('、')} 等 ${names.length} 个'
+        : names.join('、');
+
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('导入完成'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (result.playlistCount > 0)
+              Text('已导入 ${result.playlistCount} 个播放列表，共 ${result.itemCount} 首曲目'),
+            if (result.sshConfigCount > 0) ...[
+              const SizedBox(height: 6),
+              Text('已导入 ${result.sshConfigCount} 台 SSH 服务器'),
+            ],
+            if (result.skippedSshConfigs > 0) ...[
+              const SizedBox(height: 6),
+              Text(
+                '跳过 ${result.skippedSshConfigs} 台已存在的服务器',
+                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            ],
+            if (summary.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                summary,
+                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            ],
+            if (result.skippedPlaylists > 0 || result.skippedItems > 0) ...[
+              const SizedBox(height: 8),
+              Text(
+                '已跳过 ${result.skippedPlaylists} 个无效列表、${result.skippedItems} 条无效曲目',
+                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            ],
+            if (result.unmatchedSshPlaylists > 0) ...[
+              const SizedBox(height: 8),
+              Text(
+                '其中 ${result.unmatchedSshPlaylists} 个 SSH 列表在本机找不到匹配的服务器，'
+                '请先在"SSH 服务器配置"中添加同一主机后再加载。',
+                style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
+              ),
+            ],
+            const SizedBox(height: 12),
+            const Text(
+              '可在"播放列表 → 已保存"中查看。',
+              style: TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 把名称列表压缩成“最多 3 个 + 等 N 台”
+  String _summarizeNames(List<String> names) {
+    if (names.length <= 3) return names.join('、');
+    return '${names.take(3).join('、')} 等 ${names.length} 台';
   }
 
   void _showTimerDialog(BuildContext context) {

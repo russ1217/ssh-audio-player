@@ -81,60 +81,97 @@ class _FullscreenPlayerScreenState extends State<FullscreenPlayerScreen> with Wi
       body: Consumer<AppProvider>(
         builder: (context, provider, child) {
           if (provider.currentPlayingFile == null) {
-            return const Center(
-              child: Text(
-                '没有正在播放的文件',
-                style: TextStyle(color: Colors.white, fontSize: 24),
+            return SafeArea(
+              child: Column(
+                children: [
+                  // ✅ 返回按钮常显，空状态也能退出全屏
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: IconButton(
+                        icon: const Icon(Icons.arrow_back, color: Colors.white, size: 28),
+                        tooltip: '退出全屏',
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                    ),
+                  ),
+                  const Expanded(
+                    child: Center(
+                      child: Text(
+                        '没有正在播放的文件',
+                        style: TextStyle(color: Colors.white, fontSize: 24),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             );
           }
 
           return SafeArea(
             child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                // ✅ 顶部：文件名显示
+                // ✅ 顶部：返回按钮（左上角常显，不会被内容挤出屏幕）+ 文件名
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-                  child: Text(
-                    provider.currentPlayingFile!.name,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 20,
-                      fontWeight: FontWeight.w500,
-                    ),
-                    textAlign: TextAlign.center,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back, color: Colors.white, size: 28),
+                        tooltip: '退出全屏',
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                      Expanded(
+                        child: Text(
+                          provider.currentPlayingFile!.name,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w500,
+                          ),
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      // 与左侧返回按钮等宽，保证文件名视觉居中
+                      const SizedBox(width: 48),
+                    ],
                   ),
                 ),
-                
-                const Spacer(),
-                
-                // ✅ 中间：超大字体显示当前播放时间（秒表样式）
-                StreamBuilder<Duration>(
-                  stream: provider.audioPlayerService.positionStream,
-                  initialData: provider.position,
-                  builder: (context, snapshot) {
-                    final currentPosition = snapshot.data ?? Duration.zero;
-                    return Text(
-                      _formatTimeAsStopwatch(currentPosition),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 80,
-                        fontWeight: FontWeight.bold,
-                        fontFamily: 'monospace',
+
+                // ✅ 中间：超大字体秒表，按剩余高度自适应缩放，
+                // 避免固定 80px 在矮横屏上把底部控件顶出屏幕
+                Expanded(
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: StreamBuilder<Duration>(
+                        stream: provider.audioPlayerService.positionStream,
+                        initialData: provider.position,
+                        builder: (context, snapshot) {
+                          final currentPosition = snapshot.data ?? Duration.zero;
+                          return Text(
+                            _formatTimeAsStopwatch(currentPosition),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 80,
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'monospace',
+                            ),
+                          );
+                        },
                       ),
-                    );
-                  },
+                    ),
+                  ),
                 ),
-                
-                const Spacer(),
-                
-                // ✅ 底部：进度条和总时长
+
+                // ✅ 底部：进度条、总时长和控制按钮
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       // 进度条
                       StreamBuilder<Duration>(
@@ -220,7 +257,7 @@ class _FullscreenPlayerScreenState extends State<FullscreenPlayerScreen> with Wi
                         },
                       ),
                       
-                      const SizedBox(height: 24),
+                      const SizedBox(height: 12),
                       
                       // ✅ 控制按钮
                       Row(
@@ -257,18 +294,6 @@ class _FullscreenPlayerScreenState extends State<FullscreenPlayerScreen> with Wi
                             onPressed: () => provider.seekForward(const Duration(seconds: 10)),
                           ),
                         ],
-                      ),
-                      
-                      const SizedBox(height: 16),
-                      
-                      // 退出全屏按钮
-                      TextButton.icon(
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: const Icon(Icons.fullscreen_exit, color: Colors.white70),
-                        label: const Text(
-                          '退出全屏',
-                          style: TextStyle(color: Colors.white70, fontSize: 16),
-                        ),
                       ),
                     ],
                   ),

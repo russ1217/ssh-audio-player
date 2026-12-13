@@ -56,6 +56,15 @@ class DatabaseService {
     await _saveSSHConfigs(configs);
   }
 
+  /// 批量导入 SSH 配置（导入功能使用，一次写入避免多次读写）
+  Future<void> addSSHConfigs(List<SSHConfig> configs) async {
+    if (configs.isEmpty) return;
+    final existing = await getSSHConfigs();
+    final ids = existing.map((c) => c.id).toSet();
+    existing.addAll(configs.where((c) => !ids.contains(c.id)));
+    await _saveSSHConfigs(existing);
+  }
+
   Future<void> _saveSSHConfigs(List<SSHConfig> configs) async {
     final prefs = await this.prefs;
     await prefs.setStringList(
@@ -101,6 +110,14 @@ class DatabaseService {
       playlists[index] = playlists[index].copyWith(name: name);
       await _savePlaylists(playlists);
     }
+  }
+
+  /// 批量导入播放列表（导入功能使用，一次写入避免多次读写）
+  Future<void> addPlaylists(List<Playlist> playlists) async {
+    if (playlists.isEmpty) return;
+    final existing = await getPlaylists();
+    existing.addAll(playlists);
+    await _savePlaylists(existing);
   }
 
   Future<void> _savePlaylists(List<Playlist> playlists) async {

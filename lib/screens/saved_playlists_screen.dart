@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/app_provider.dart';
 import '../models/playlist.dart';
+import '../models/ssh_config.dart';
 
 class SavedPlaylistsScreen extends StatefulWidget {
   const SavedPlaylistsScreen({super.key});
@@ -11,6 +12,30 @@ class SavedPlaylistsScreen extends StatefulWidget {
 }
 
 class _SavedPlaylistsScreenState extends State<SavedPlaylistsScreen> {
+  AppProvider? _provider;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final provider = context.read<AppProvider>();
+    if (_provider != provider) {
+      _provider?.playlistsRevision.removeListener(_onPlaylistsChanged);
+      _provider = provider;
+      provider.playlistsRevision.addListener(_onPlaylistsChanged);
+    }
+  }
+
+  /// 导入 / 保存播放列表后重新查询数据库
+  void _onPlaylistsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _provider?.playlistsRevision.removeListener(_onPlaylistsChanged);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<List<Playlist>>(
@@ -157,6 +182,30 @@ class _SavedPlaylistsScreenState extends State<SavedPlaylistsScreen> {
     );
   }
 
+  /// 按快照中的 host + port + username 匹配本机 SSH 配置
+  SSHConfig? _matchConfigBySnapshot(
+    List<SSHConfig> configs,
+    Map<String, dynamic> snapshot,
+  ) {
+    final host = snapshot['host'];
+    final username = snapshot['username'];
+    if (host is! String || username is! String) return null;
+
+    final rawPort = snapshot['port'];
+    final port = rawPort is int
+        ? rawPort
+        : int.tryParse(rawPort?.toString() ?? '') ?? 22;
+
+    for (final config in configs) {
+      if (config.host == host &&
+          config.username == username &&
+          config.port == port) {
+        return config;
+      }
+    }
+    return null;
+  }
+
   String _formatDate(DateTime date) {
     final now = DateTime.now();
     final difference = now.difference(date);
@@ -215,12 +264,36 @@ class _SavedPlaylistsScreenState extends State<SavedPlaylistsScreen> {
         // 检查是否已经有相同的 SSH 连接
         if (provider.activeSSHConfig?.id != playlist.sshConfigId) {
           // 需要重新连接 SSH
-          final sshConfig = await provider.databaseService.getSSHConfigs();
-          final config = sshConfig.firstWhere(
-            (c) => c.id == playlist.sshConfigId,
-            orElse: () => throw Exception('未找到 SSH 配置'),
-          );
-          
+          final sshConfigs = await provider.databaseService.getSSHConfigs();
+          SSHConfig? config;
+          for (final candidate in sshConfigs) {
+            if (candidate.id == playlist.sshConfigId) {
+              config = candidate;
+              break;
+            }
+          }
+
+          // ✅ 导入的列表可能来自其他设备，配置 ID 与本机不同：
+          // 按快照中的 host + port + username 重新匹配，命中后回写绑定
+          if (config == null) {
+            config = _matchConfigBySnapshot(
+              sshConfigs,
+              playlist.sshConfigSnapshot!,
+            );
+            if (config != null) {
+              await provider.databaseService.updatePlaylistSSHConfig(
+                playlist.id,
+                config.id,
+                playlist.sshConfigSnapshot!,
+              );
+              debugPrint('🔗 已按快照重新绑定 SSH 配置: ${config.name}');
+            }
+          }
+
+          if (config == null) {
+            throw Exception('未找到快照中的 SSH 服务器，请先在"SSH 服务器配置"中添加该主机');
+          }
+
           await provider.connectSSH(config);
         }
       }

@@ -17,6 +17,7 @@ import '../services/background_service.dart';
 import '../services/storage_permission_service.dart';
 import '../services/network_monitor_service.dart';
 import '../services/audio_cache_service.dart';
+import '../services/playlist_transfer_service.dart';
 
 class AppProvider extends ChangeNotifier {
   final SSHService _sshService = SSHService();
@@ -61,6 +62,13 @@ class AppProvider extends ChangeNotifier {
 
   // 音频预缓存：当前曲目 + 下一条曲目
   late final AudioCacheService _cacheService = AudioCacheService(_sshService);
+
+  // 播放列表导出 / 导入（设置页使用）
+  late final PlaylistTransferService _playlistTransferService =
+      PlaylistTransferService(_databaseService);
+
+  /// 已保存播放列表的变化序号，供“已保存”页面精确刷新
+  final ValueNotifier<int> _playlistsRevision = ValueNotifier<int>(0);
   bool _isPrecaching = false;
   int _precacheToken = 0; // 每轮预缓存的令牌，用于作废旧轮次
   int _cacheFileCount = 0;
@@ -85,6 +93,9 @@ class AppProvider extends ChangeNotifier {
   // Getters
   SSHService get sshService => _sshService;
   DatabaseService get databaseService => _databaseService;
+  PlaylistTransferService get playlistTransferService =>
+      _playlistTransferService;
+  ValueNotifier<int> get playlistsRevision => _playlistsRevision;
   AudioPlayerServiceBase get audioPlayerService => _audioPlayerService;
   TimerService get timerService => _timerService;
 
@@ -2518,6 +2529,18 @@ class AppProvider extends ChangeNotifier {
     return '${d.inMinutes}分钟';
   }
 
+  // 从 JSON 文本导入播放列表与 SSH 服务器（设置 → 备份与恢复）
+  Future<PlaylistImportResult> importPlaylistsFromJson(String raw) async {
+    final result = await _playlistTransferService.importFromJson(raw);
+    // 通知“已保存”页面重新加载
+    _playlistsRevision.value++;
+    // 备份可能带有新的 SSH 服务器，同步刷新到界面
+    if (result.sshConfigCount > 0) {
+      await _loadSSHConfigs();
+    }
+    return result;
+  }
+
   // 保存播放列表到数据库
   Future<void> savePlaylistToDatabase(String name) async {
     final playlist = await _databaseService.createPlaylist(name);
@@ -2568,6 +2591,9 @@ class AppProvider extends ChangeNotifier {
       await _databaseService.addPlaylistItem(playlist.id, item);
     }
     
+    // 通知“已保存”页面重新加载
+    _playlistsRevision.value++;
+
     debugPrint('✅ 播放列表已保存: $name (${_playlist.length} 首歌曲), 模式=${_isLocalMode ? "本地" : "SSH"}');
   }
 
@@ -2716,6 +2742,7 @@ class AppProvider extends ChangeNotifier {
     _audioPlayerService.dispose();
     _timerService.dispose();
     _databaseService.close();
+    _playlistsRevision.dispose();
     super.dispose();
   }
 
